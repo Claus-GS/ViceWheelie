@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.6.1
+
+- **ViceWheelie is one word now**, in the menu and everywhere else, like my other mods. Nothing else has changed.
+
+## 1.6.0
+
+- **Automatic wheelies.** Hold the stick back on a little throttle: the front comes up to your angle and stays there, and you
+  just steer and do the speed. It works for stoppies too. If you had the dial as a guide, you get this one now.
+- **You can steer in a wheelie.** Bikes and quads turn with the front up, and **Wheelie steering** sets how much.
+- **You set the angle** the front rides at, one for motorbikes, one for quads and one for bicycles.
+- **Hold a medium speed**, so you can weave through traffic on one wheel.
+- **A new menu**, still on F11 or R1 + D-pad down. What you set in the old one is kept.
+- **Side-by-sides are left alone, and the Nimbe and Aphid scooters are motorbikes.**
+- **It works next to my other mods**: ViceShift, ViceRally, ViceManual, ViceDrag and ViceDriftCam, in any mix. Beside Vice
+  Drift Cam, which uses F11 for its cameras, the menu is on F2.
+
 ## 1.5.2 (2026-12-24)
 
 - Before its kick a bike can be walked backwards: hold the brake (or its key) and the rider pushes it back with his feet,
@@ -58,7 +74,7 @@
 
 ## 1.0.0 (2026-12-23)
 
-The first Vice Wheelie. It grew out of Vice Bike 0.13.0 and takes its place: the wheelie, the stoppie, the hop and
+The first ViceWheelie. It grew out of Vice Bike 0.13.0 and takes its place: the wheelie, the stoppie, the hop and
 the kickstart are the ones from there, the first three unchanged in how they ride, and everything that wasn't
 finished is gone.
 

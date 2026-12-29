@@ -2,7 +2,7 @@
 -- the air the bike is the game's.
 local H = dofile("tests/support/bikesim.lua")
 H.onR3()
-local function state() return fake.mod_vh.exports.state() end
+local function state() return fake.mod_vh.exports.state().bike end
 
 local function balance(w, frames)
   for _ = 1, frames do
@@ -104,8 +104,8 @@ test("in the air the bike is the game's: off a ramp nothing is pushed, with the 
   end
 end)
 
-test("the mod has no gears and, riding, leaves the engine, the rider's seat and the game's speed alone", function()
-  local w = H.sim()
+test("the mod, riding, leaves the engine, the rider's seat and the game's speed alone", function()
+  local w = H.sim({config = H.CONFIG})
   w.step(30)
   w.rollTo(25)
   for _ = 1, 50 do w.step(1, 1, 0, 0, 1) end
@@ -117,10 +117,9 @@ test("the mod has no gears and, riding, leaves the engine, the rider's seat and 
   ok(next(w.st.others) == nil, "no native of the seat, the power or the game's speed is called")
   eq(w.st.engineCalls, 0, "nor the engine's: that is only for the kickstart, as the rider gets on")
   for _, e in ipairs(fake.emitted) do
-    ok(e.name:find("^vicewheelie:"), "only the mod's own events go out: " .. e.name)
-    ok(not e.json:find("cap", 1, true) and not e.json:find("gear", 1, true), "and none speaks of a cap or a gear")
+    ok(e.name:find("^vwheelie:") or e.name == "vicedriftcam:hello", "only the mod's own events go out: " .. e.name)
+ok(not e.name:find("state") or (e.json:find('"cap":0.0', 1, true) and e.json:find('"gear":0', 1, true)), "no cap and no gear is asked for")
   end
-  ok(not w.logged("gear"), "and the log says nothing of gears")
 end)
 
 test("the ride recorder, switched on, writes what the bike did to bikelog-<model>.csv", function()
@@ -145,7 +144,7 @@ test("the ride recorder, switched on, writes what the bike did to bikelog-<model
     eq(commas, head, "fields in a row")
   end
   ok(text:find(",wheelie,", 1, true) and text:find(",ride,", 1, true), "the wheelie and the ride before it")
-  ok(w.logged("Vice Wheelie: wheelie "), "and a line in the log for the wheelie")
+  ok(w.logged("ViceWheelie: wheelie "), "and a line in the log for the wheelie")
 end)
 
 test("the recorder stays light: the file is saved at most once a minute and keeps about a thousand rows", function()

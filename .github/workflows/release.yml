@@ -44,4 +44,4 @@ jobs:
         run: |
           v=${{ steps.version.outputs.v }}
           gh release create "v$v" "dist/ViceWheelie-$v.zip" "dist/ViceWheelie-$v.zip.sha256" \
-            --target "$GITHUB_SHA" --title "Vice Wheelie $v" --notes-file build/notes.md
+            --target "$GITHUB_SHA" --title "ViceWheelie $v" --notes-file build/notes.md

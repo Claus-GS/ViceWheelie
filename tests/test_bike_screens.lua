@@ -4,7 +4,7 @@
 local H = dofile("tests/support/bikesim.lua")
 H.onR3()
 
-local function state() return fake.mod_vh.exports.state() end
+local function state() return fake.mod_vh.exports.state().bike end
 local function label(s)
   for _, d in ipairs(fake.draws) do
     if (d.kind == "text" or d.kind == "text_styled") and d.text == s then return true end
@@ -14,7 +14,7 @@ end
 -- the last word the mod sent its plugin about which buttons to keep from the game
 local function lastState()
   local last
-  for _, e in ipairs(fake.emitted) do if e.name == "vicewheelie:state" then last = e.json end end
+  for _, e in ipairs(fake.emitted) do if e.name == "vwheelie:state" then last = e.json end end
   return last
 end
 -- the game paused for so many frames: its clock stands still while the frames go on
@@ -53,26 +53,26 @@ end
 test("the game paused: the open menu leaves the screen, gives the pad back, and stays shut afterwards", function()
   local w = H.sim()
   w.step(10)
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
-  ok(label("WHEELIES"), "the menu is open")
+  ok(label("ViceWheelie"), "the menu is open")
   ok(w.st.hide & 1 ~= 0, "and its buttons are kept from the game")
   paused(30)
   eq(#fake.draws, 0, "paused: nothing of the mod's is on the screen")
-  eq(lastState(), '{"hide":0}', "and the plugin is told to keep no button from the game's own menu")
+  eq(tonumber(lastState():match('"hide":(%d+)')), 0, "and the plugin is told to keep no button from the game's own menu")
   -- back in the game it is still shut: it was closed, not hidden
   w.step(30)
-  ok(not label("WHEELIES") and not label("Vice Wheelie (everything)"), "running again: the menu stays shut")
-  fake.press("F11")
+  ok(not label("ViceWheelie") and not w.menuUp(), "running again: the menu stays shut")
+  fake.press("F12")
   w.step(3)
-  ok(label("WHEELIES"), "until its key opens it again")
+  ok(label("ViceWheelie"), "until its key opens it again")
 end)
 
 test("over the pause menu or the map the menu doesn't open: not with its key, not with the pad", function()
   local w = H.sim()
   w.step(10)
   paused(20)
-  fake.press("F11")
+  fake.press("F12")
   paused(5)
   eq(#fake.draws, 0, "its key opens nothing")
   w.hold("rb", true) w.hold("down", true)
@@ -80,20 +80,18 @@ test("over the pause menu or the map the menu doesn't open: not with its key, no
   w.hold("rb", false) w.hold("down", false)
   eq(#fake.draws, 0, "nor do R1 + D-pad down")
   w.step(30)
-  ok(not label("WHEELIES"), "and it isn't open when the game runs again either")
-  fake.press("F11")
+  ok(not label("ViceWheelie"), "and it isn't open when the game runs again either")
+  fake.press("F12")
   w.step(3)
-  ok(label("WHEELIES"), "the key works again")
+  ok(label("ViceWheelie"), "the key works again")
 end)
 
 test("what the menu changed before a pause shut it is kept", function()
   local w = H.sim()
   w.step(10)
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
-  -- the seventh row that can be stood on is the hop's switch
-  for _ = 2, 7 do fake.key("DOWN", true) w.step(1) fake.key("DOWN", false) w.step(1) end
-  fake.key("RETURN", true) w.step(1) fake.key("RETURN", false) w.step(1)
+  ok(w.go() and w.click("Bunny hop"), "the hop's switch")
   paused(30)
   ok(w.store():find('"hop":false', 1, true), "kept in store.json: " .. w.store())
   w.step(10)
@@ -226,9 +224,9 @@ local THINGS = {
   menu = function()
     local w = H.sim()
     w.step(10)
-    fake.press("F11")
+    fake.press("F12")
     w.step(3)
-    ok(label("WHEELIES"), "the menu is open")
+    ok(label("ViceWheelie"), "the menu is open")
     return w
   end,
   kick = function()
@@ -258,12 +256,8 @@ local THINGS = {
   note = function()
     local w = H.sim()
     w.step(10)
-    fake.press("F11")
-    w.step(3)
-    fake.key("RETURN", true) w.step(1) fake.key("RETURN", false) w.step(1)
-    fake.press("F11")
-    w.step(3)
-    ok(label("Vice Wheelie OFF: the game as it comes") and not label("Vice Wheelie (everything)"), "only a note is up")
+    w.power()
+    ok(label("ViceWheelie OFF: the game as it comes") and not w.menuUp(), "only a note is up")
     return w
   end,
 }
@@ -276,7 +270,7 @@ for name, make in pairs(THINGS) do
       if name == "menu" and (b == "down" or b == "left" or b == "right") then
         w.hold(b, true)
         w.step(60)
-        ok(label("WHEELIES") and w.st.hide & (1 << 12) ~= 0,
+        ok(w.menuUp() and w.st.hide & (1 << 12) ~= 0,
           b .. " works the mod's own menu, and the game doesn't get it")
       else
         w.hold(b, true)
@@ -291,16 +285,16 @@ end
 
 test("the pause: gone before it, back at once after it, the menu shut", function()
   local w = rideWheelie()
-  fake.press("F11")
+  fake.press("F12")
   w.step(2, 0.6)
-  ok(label("WHEELIES"), "the menu is open too")
+  ok(label("ViceWheelie"), "the menu is open too")
   w.hold("start", true)
   w.step(1, 0.6)
   eq(#fake.draws, 0, "nothing as the pause comes")
   eq(w.st.hide & (1 << 12), 0, "and the arrows are the game's again, for its own menu")
   hold(9000)
   w.step(3, 0.6)  -- (the press that closed the pause is still down)
-  ok(not label("WHEELIES"), "the menu stays shut")
+  ok(not label("ViceWheelie"), "the menu stays shut")
   if state().wheelie then ok(#fake.draws > 0, "the dial is back at once") end
   ok(not w.logged("still up as that came"), "nothing to report")
 end)
@@ -320,11 +314,11 @@ test("a press the plugin holds back (the touchpad's map) clears the screen, and 
   local w = rideWheelie()
   local function shown()
     local last
-    for _, e in ipairs(fake.emitted) do if e.name == "vicewheelie:shown" then last = e.json end end
+    for _, e in ipairs(fake.emitted) do if e.name == "vwheelie:shown" then last = e.json end end
     return last
   end
   eq(shown(), '{"on":1}', "something is on the screen")
-  fake.event("vicewheelie:hold", '{"buttons":1048576}')
+  fake.event("vwheelie:hold", '{"buttons":1048576}')
   w.step(1, 0.6)
   eq(#fake.draws, 0, "nothing any more")
   eq(shown(), '{"on":0}', "and the plugin knows")
@@ -347,18 +341,18 @@ test("an arrow's menu fades after it is let go: nothing until then, and a tap is
   w.step(25, 1)
   ok(label("KICK"), "back")
   w.press("right", 5, 1)
-  w.step(2, 1)
-  ok(label("KICK"), "a tap (the indicator): back straight after")
+  w.step(6, 1)
+  ok(label("KICK"), "a tap (the indicator): back as long after as it was held")
 end)
 
-test("in Quick Navigation R1 is the game's: the mod's menu doesn't open, nor with F11", function()
+test("in Quick Navigation R1 is the game's: the mod's menu doesn't open, nor with F12", function()
   local w = H.sim()
   w.step(10)
   w.hold("down", true)
   w.step(20)
   w.hold("rb", true)
   w.step(60)
-  fake.press("F11")
+  fake.press("F12")
   w.step(2)
   eq(#fake.draws, 0, "nothing opens over it")
   eq(w.st.hide & (1 << 12), 0, "and the arrow stays the game's")
@@ -367,29 +361,29 @@ test("in Quick Navigation R1 is the game's: the mod's menu doesn't open, nor wit
   eq(#fake.draws, 0, "nor afterwards")
   w.hold("rb", true)
   w.step(5)
-  w.hold("down", true)
+  w.hold("right", true)
   w.step(3)
-  ok(w.st.hide & (1 << 12) ~= 0, "R1 first: the arrow is kept from the game, so its menu doesn't come")
+  ok(w.st.hide & (1 << 14) ~= 0, "R1 first: the arrow is kept from the game, so its menu doesn't come")
   w.step(40)
-  ok(label("WHEELIES"), "and the mod's menu opens")
+  ok(label("ViceWheelie"), "and the mod's menu opens")
   w.step(60)
-  ok(label("WHEELIES"), "held on: it stays")
+  ok(label("ViceWheelie"), "held on: it stays")
 end)
 
-test("the menu closed with R1 + D-pad down: the arrow stays kept until it is let go", function()
+test("the menu closed with R1 + D-pad right: the arrow stays kept until it is let go", function()
   local w = H.sim()
   w.step(10)
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
-  w.hold("rb", true) w.hold("down", true)
+  w.hold("rb", true) w.hold("right", true)
   w.step(40)
-  ok(not label("WHEELIES"), "closed")
+  ok(not label("ViceWheelie"), "closed")
   w.hold("rb", false)
   w.step(30)
-  ok(w.st.hide & (1 << 12) ~= 0, "no Quick Navigation from the same press")
-  w.hold("down", false)
+  ok(w.st.hide & (1 << 14) ~= 0, "no Quick Navigation from the same press")
+  w.hold("right", false)
   w.step(3)
-  eq(w.st.hide & (1 << 12), 0, "let go: the game's again")
+  eq(w.st.hide & (1 << 14), 0, "let go: the game's again")
 end)
 
 test("the menu open on foot: its buttons are kept from the game there too", function()
@@ -397,10 +391,10 @@ test("the menu open on foot: its buttons are kept from the game there too", func
   w.step(10)
   fake.enter(nil)
   w.step(3)
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
-  ok(label("WHEELIES") and w.st.hide & (1 << 13) ~= 0, "D-pad left opens no radio menu under it")
-  fake.press("F11")
+  ok(label("ViceWheelie") and w.st.hide & (1 << 13) ~= 0, "D-pad left opens no radio menu under it")
+  fake.press("F12")
   w.step(3)
   eq(w.st.hide, 0, "none once it is shut")
 end)
@@ -408,11 +402,11 @@ end)
 test("without the plugin an arrow held is the game's: the mod's menu shuts", function()
   local w = H.sim({plugin = false})
   w.step(10)
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
   w.press("down", 5)
   w.step(3)
-  ok(label("WHEELIES"), "a tap works the menu")
+  ok(label("ViceWheelie"), "a tap works the menu")
   w.hold("left", true)
   w.step(20)
   eq(#fake.draws, 0, "held, the menu is gone")

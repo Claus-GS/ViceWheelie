@@ -1,84 +1,75 @@
-# Vice Wheelie 1.5.2
+# ViceWheelie
 
-Balance wheelies and stoppies with a small round dial, a bunny hop and a kickstart, for motorbikes, quads and
-bicycles in GTA VI story mode. Needs ViceHook 0.24.0 or newer and nothing else. Its own `ViceWheelie.asi`, in the mods folder beside
-`ViceHook.dll`, keeps the open menu's buttons from the game; everything else works without it.
-https://github.com/Claus-GS/ViceWheelie
+Wheelies you hold yourself, for motorbikes, quads and bicycles in GTA VI story mode. You keep a needle on a green spot with
+the throttle, the brake and the stick, and your best distance is saved. Or set it to automatic, and the bike balances itself
+while you steer.
+
+## Requirements
+
+- GTA VI (PC build 1.0.2.1) under a runner that ViceHook supports: VODKA, larp, VIctory or darner.
+- [ViceHook](https://github.com/0x000NULL/vicehook/releases) **0.24.0 or newer**, with `ViceLua.asi` or ViceMenu.
+- **SDL3, if you play with a PlayStation controller under VODKA. This is required.**
+  1. In VODKA's launcher, install **SDL3** under *System > Runtimes*.
+  2. Set *Controls > Controller > PlayStation controller input* to **SDL**.
+  3. Start the game again.
+
+## Install
+
+Close the game first. With ViceHook's installer:
+
+```
+install.bat -Mod path\to\ViceWheelie-1.6.1.zip
+```
+
+By hand: copy `asi\ViceWheelie.asi` into the mods folder (the one with `ViceHook.dll`) and the `scripts\vice-wheelie` folder into that
+mods folder's `scripts` folder. `install.bat -RemoveMod vice-wheelie` takes it out again.
+
+An update keeps what you set in the menu. `config.lua` is replaced, so copy any edits you made to it first.
+
+## Controls
 
 | Pad | Keyboard | |
 |---|---|---|
-| Throttle + left stick back | Throttle + Z | Wheelie |
-| Brake + left stick forward | Brake + T | Stoppie |
-| Throttle, brake, left stick | Throttle held, Z (up) and T (down) | Keep the dial's needle on the green spot |
-| Left stick flicked from bottom to top, off the brake | B held, then let go | Bunny hop |
-| Throttle held, left stick up, then flicked down | Throttle held, T, then Z | Kickstart, on a bike you just got on |
-| Brake | Brake | Before the kick: walk the bike backwards |
-| R1 (Xbox: RB) + D-pad down held half a second | F11 | Menu |
+| R1 + D-pad down, held half a second | F11 | The menu |
+| Throttle held, left stick up, then flicked down | throttle held, T, then Z | Kick it over |
+| Before the kick: brake, held | brake, held | Walk the bike backwards |
+| Throttle + left stick back | throttle + Z | Wheelie |
+| Brake + left stick forward | brake + T | Stoppie |
+| Left stick flicked from bottom to top | B | Bunny hop |
 
-On the keyboard the throttle and the brake are the game's own keys. In a wheelie hold the throttle down: it keeps the
-needle still, **Z** takes it up and **T** down (in a stoppie the brake holds it, T takes it up and Z down). Let the
-throttle go and the front comes down. The keys are `key_lean_back`, `key_lean_forward` and `key_hop` in `config.lua`.
-Z, T and B are free in VODKA's default key bindings.
+The keys in `this type` have none until you give them one. Every button and key can be changed in the menu, under
+**Options > Buttons**, or in `config.lua`.
 
-- **The wheelie.** Full throttle with the left stick pulled back brings the front up, and a small round dial shows
-  just right of the bike, with the metres ridden in its middle. From there the mod holds the bike at the angle the
-  dial's needle says, and the needle is yours to keep on the **green spot**:
-  - the **throttle** carries it: more lifts the front, less drops it. What holds the needle still is about what
-    holds the bike's speed, and it follows the throttle you have been riding on, so a wheelie can be ridden slow
-    or fast;
-  - the **brake** (or Cross) brings the front down: gently on the spot, hard when the needle is well over it. It
-    is the save when the bike is going over;
-  - the **stick** trims: held back it helps a little, pushed forward it pulls the front down fast, and a flick
-    counts at once.
+## Wheelies
 
-  The spot goes with the speed: the faster the wheelie, the further up the dial it sits and the higher the nose
-  rides. The needle gets livelier the longer the wheelie lasts. Off the dial's top end the bike loops out over its
-  back wheel ("Flip over when too far back" in the menu: off, the front only drops); off the bottom end the front
-  is set down and the wheelie is over.
-- **The stoppie** is the same the other way round: a hard brake with the stick pushed forward lifts the back, the
-  brake carries it, the throttle lets it down, and its spot comes down the dial as the bike slows.
-- **Difficulty** (the menu's slider, 1 to 10, 5 as the mod comes; higher is harder): at 1 a wheelie holds itself
-  on the throttle, at 10 it is all yours and the needle is lively.
-- **Start assists** ("Wheelie start assist" and "Stoppie start assist" in the menu): on, the mod lifts the front
-  (or the back) for you when you ask for it as above. Off, you get it up yourself and the dial takes it from
-  there.
-- **Each wheelie's length** stands for a moment under where the dial was when it is over, with your longest so far
-  (kept between sessions), or NEW BEST. One that loops out, or goes over on its side, doesn't count.
-- **The guide** ("Balance wheelies" switched off in the menu): the wheelie and the stoppie are the game's own
-  and the mod pushes nothing. The dial shows where the nose really is, from 6 degrees at its bottom end
-  to 62 at its top, and the green is the best angle at the speed you are going, as high as the nose can ride while
-  the engine still drives the bike: about 44 degrees up to 30 km/h, 37 at 55, 30 at 80 and 24 from 100 (measured
-  on a Sanchez). On the keyboard the lean keys do nothing here.
-- **Bunny hop.** Flick the left stick from its bottom straight to its top. The menu's slider sets the height. It works
-  just after leaving a ramp's lip too, for a higher jump, but not in a wheelie or a stoppie, nor on the brake: the
-  stick has other work there. In the air the bike is the game's. The menu turns the hop off. If you would rather
-  have a button or a key, set `pad_hop` in `config.lua` (the keyboard has B): hold to preload, let go to pop.
-- **Kickstart.** A motorbike or a quad you get on has its engine off, whatever you press. Hold the throttle and
-  the kick's display comes up where the balance dial sits: the word KICK, beside it the lever (a bright dot on a
-  straight row of dots, up and down with the left stick), and under them LEFT STICK UP, THEN DOWN. Take the stick
-  to the top, then flick it to the bottom in one quick stroke. The bike dips, the display turns green, says
-  STARTED, and the engine runs. A bike you have been on this session starts on the first kick, a new one takes one
-  to three (AGAIN); a slow push is no kick (HARDER, in red). It asks every time you get on, at a standstill.
-  On the keyboard press T, then Z. "Bikes need a kick to
-  start" in the menu switches it off.
-- **The menu** (F11, or R1 + D-pad down held half a second) has a line at its foot that says what the row under
-  the cursor does. Over the pause menu, the map, the menus on D-pad down, left and right held and a screen
-  faded to black it shuts, and the mod draws nothing. For its pad buttons press R1 first, then D-pad down.
-- **ViceWheelie.asi** keeps the open menu's buttons from the game (and a hop button, if you set one); without it
-  they also do their usual job. It goes through the hook ViceHook already has on the pad's buttons
-  and changes no code of the game's. It needs a runner that reads the pad through SDL 3 (VODKA and larp do; a
-  DualSense under VODKA: Controls, Controller, PlayStation controller input: SDL). It loads when the game starts.
-- **Coming from Vice Bike?** Vice Wheelie takes its place: take out `ViceBike.asi` and the folder
-  `scripts\vice-bike`. While Vice Bike is still there and switched on, Vice Wheelie waits and says so.
+**Wheelies** on the menu's first page has three choices: the game's own, **Automatic** (hold the stick back on a little
+throttle, and the front comes up to your angle and stays there) and **You balance** (you hold it, on the dial).
+**Wheelie settings** has the difficulty, the angle, how well you turn with the front up, and a steady speed to weave with.
 
-The menu's changes are kept, also through updates. `config.lua` has the starting values and what the menu doesn't
-(buttons, keys, where the dial sits and how big it is, `skip_models`). Save it while the game runs and the mod
-reloads.
+## With my other mods
 
-## If something feels wrong
+You can run ViceWheelie next to the other Vice mods, in any mix. They work out between them who does what:
 
-`ViceHook.log` in the mods folder has a line from `Vice Wheelie` saying what it found, and one for each wheelie
-saying how it ended. For a report, set `record = true` in `config.lua`, ride, and send `bikelog-<model>.csv` from
-this folder with those lines: it holds what the bike did and what the mod pushed.
+- **ViceShift, ViceRally, ViceManual**: they do the gears and leave a bike's engine to the kick.
+- **ViceDriftCam**: it uses F11 for its cameras, so this menu is on **F2** beside it. On the pad nothing changes.
+- **ViceDrag** is for cars, this one is for bikes.
+- **ViceUnleashed** has everything in one mod. With it installed, ViceWheelie does nothing and says so.
 
-MIT licence (LICENSE). A fan-made mod, not affiliated with Rockstar Games or Take-Two Interactive.
+Only one of their menus is open at a time. If ViceDriftCam's menu is open, close it before you open another.
+
+## If something's off
+
+| You see | It means |
+|---|---|
+| *ViceWheelie.asi missing* | `ViceWheelie.asi` isn't next to `ViceHook.dll`, or the game wasn't restarted since it was copied in. |
+| *ViceWheelie.asi is old: update it* | Copy in the plugin from the same zip as the scripts. |
+| A car is taken for a bike, or the other way round | Put its name from `ViceHook.log` under `car_models` or `bike_models` in `config.lua`. |
+| The menu's key does nothing | Another window has the keyboard: click into the game. |
+
+If you report a problem, please add the `ViceWheelie` lines from `ViceHook.log`, your runner, and the car or bike.
+
+## Credits and licence
+
+Made by Claus. Built on [ViceHook](https://github.com/0x000NULL/vicehook) by Ethan Aldrich. MIT, see `LICENSE`; third-party
+material is listed in `NOTICE.md`. ViceWheelie is a fan-made mod, not made by, endorsed by or affiliated with Rockstar Games or
+Take-Two Interactive.

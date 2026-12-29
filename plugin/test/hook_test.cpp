@@ -1,423 +1,49 @@
-// Tests ViceWheelie.cpp's way into the line at SDL_GetGamepadButton on Linux, on real machine code: a stand-in for
-// SDL's function gets a 5-byte jump (E9 rel32) to a relay with ViceHook's detour in it, as MinHook leaves it, other
-// plugins put their filters on it in their own ways, plugins are loaded, unloaded and reloaded, and the test reads
-// buttons through whatever is there.
-//   g++ -std=c++17 -O1 -Wall -Wextra -I plugin/test plugin/test/hook_test.cpp -o build/hook_test && build/hook_test
-//   build/hook_test <runs>                      that many random runs for each seed (3000 when not given)
-//   build/hook_test <runs> <seed> <run> [rough] one run of one seed, told step by step
-#include <algorithm>
+// Tests ViceWheelie.cpp's SDL_GetGamepadButton hook on Linux, on real machine code: a stand-in for SDL's function is
+// a 5-byte jump (E9 rel32) to a stand-in for ViceHook's detour, as MinHook leaves it, and the test calls through it.
+// And its hook on the game's gearbox update: a stand-in game image with the three functions at the places they have
+// in game build 1.0.2.1, a stand-in gearbox, and stand-ins for ViceHook's hookInstall, memRead and the build's name.
+// And the in-car view: the same image with the call that finishes the game's first-person camera at its place, made
+// for real through the plugin's thunk, a car driven past it frame by frame, and a stand-in for the game's view.
+//   g++ -std=c++17 -I plugin/test plugin/test/hook_test.cpp -o build/hook_test && build/hook_test
+#include <vector>
+#include <cstddef>
 #include <cstdio>
 #include <cwchar>
-#include <random>
-#include <string>
-#include <vector>
+#include "../ViceWheelie.cpp"
 
-#include "../ViceWheelie.cpp"
-// The same plugin a second time, as another plugin of its kind would be in the same game (a filter and a state of
-// its own): the two have to live with each other too.
-namespace twin {
-#include "../ViceWheelie.cpp"
-}
 
 HMODULE g_testSdl;
 void* g_testButtonFn;
-ULONGLONG g_testNow = 1000000;
+const wchar_t* g_testPlugin;
 HMODULE g_testViceHook = reinterpret_cast<HMODULE>(0x7000);
 TestRange g_testRanges[64];
 int g_testRangeCount;
 uint8_t* g_testPool;
 int g_testPoolUsed;
 int g_testProtects;
+ULONGLONG g_testNow = 1000000;
 
-static int g_failed, g_checks;
-static bool g_quiet;  // (the thousands of checks of the random runs: only the failures are printed)
+static int g_viceHookCalls;
+static uint32_t g_padUp;  // buttons that read up (bits); the rest read pressed
+static bool viceHookDetour(void*, int button) {  // ViceHook's detour: every button reads pressed, but those
+    g_viceHookCalls++;
+    return button >= 0 && !(button < 32 && (g_padUp >> button & 1));
+}
+
+static HookResult tryHook() {  // in the line at once, without the wait for others
+    g_bareSince = 1;
+    return look(g_testNow);
+}
+
+static int g_failed;
 #define CHECK(c, what)                                                    \
     do {                                                                  \
-        g_checks++;                                                       \
-        if (c) { if (!g_quiet) printf("pass %s\n", what); }               \
+        if (c) printf("pass %s\n", what);                                 \
         else printf("FAIL %s (line %d)\n", what, __LINE__), g_failed++;  \
     } while (0)
 
-static std::vector<std::string> g_log, g_events;
-static void keepLog(const char* line) { g_log.push_back(line); }
-static BOOL keepEvent(const char* name, const char* json) {
-    g_events.push_back(std::string(name) + " " + json);
-    return TRUE;
-}
-static bool logged(const char* what) {
-    for (const auto& l : g_log)
-        if (l.find(what) != std::string::npos) return true;
-    return false;
-}
-
-// ---- what VirtualQuery says
-
-static void range(void* at, void* base, bool gone, const wchar_t* file, size_t len = 1, bool readOnly = false) {
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(at);
-    for (int i = 0; i < g_testRangeCount; i++) {
-        if (g_testRanges[i].lo != lo) continue;
-        g_testRanges[i] = {lo, lo + len, base, gone, file, readOnly};
-        return;
-    }
-    if (g_testRangeCount >= 64) printf("FAIL the test's list of ranges is full\n"), g_failed++;
-    else g_testRanges[g_testRangeCount++] = {lo, lo + len, base, gone, file, readOnly};
-}
-
-// ---- the game: SDL3.dll, ViceHook's hook, the reads
-
-static int g_depth;      // how deep in filters a read is
-static bool g_loop;      // a read went round in a circle
-static bool g_dead;      // a read went into a plugin that had been unloaded
-static int g_vhCalls;
-static bool viceHookDetour(void*, int button) {  // ViceHook's detour: every button reads pressed
-    g_vhCalls++;
-    return button >= 0;
-}
-
-struct Sdl {
-    uint8_t* fn;        // its SDL_GetGamepadButton, 8-byte aligned
-    uint8_t* vhRelay;   // MinHook's relay for it: after the copied start of the function, at no round address
-    HMODULE handle;
-};
-static uint8_t* g_page;
-static Sdl g_sdls[8];
-static int g_cur = -1;   // which SDL3.dll is loaded (-1: none)
-static const uint8_t kPlain[8] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90};  // mov eax, 1; ret
-
-static void relayTo(uint8_t* at, void* to) {  // jmp [rip+0], and the address
-    at[0] = 0xFF, at[1] = 0x25, memset(at + 2, 0, 4);
-    const uint64_t abs = reinterpret_cast<uint64_t>(to);
-    memcpy(at + 6, &abs, 8);
-}
-static uint64_t slotOf(const uint8_t* relay) {
-    uint64_t slot;
-    memcpy(&slot, relay + 6, 8);
-    return slot;
-}
-static void jumpTo(uint8_t* at, void* to) {  // E9 rel32, then the rest of a function's first 8 bytes
-    const int32_t rel = static_cast<int32_t>(reinterpret_cast<uint8_t*>(to) - (at + 5));
-    at[0] = 0xE9;
-    memcpy(at + 1, &rel, 4);
-    at[5] = 0xCC, at[6] = 0xCC, at[7] = 0xCC;
-}
-static uint64_t headOf(int i) {
-    uint64_t head;
-    memcpy(&head, g_sdls[i].fn, 8);
-    return head;
-}
-// The runner loads SDL3.dll (again, somewhere else): a fresh copy, nobody's hook on it.
-static void sdlLoad(int i) {
-    g_cur = i;
-    memcpy(g_sdls[i].fn, kPlain, 8);
-    g_testSdl = g_sdls[i].handle, g_testButtonFn = g_sdls[i].fn;
-}
-static void sdlUnload() { g_cur = -1, g_testSdl = nullptr, g_testButtonFn = nullptr; }
-// ViceHook hooks the SDL3.dll that is loaded: the jump to MinHook's relay, and its detour's address in that.
-static void vhHook() {
-    relayTo(g_sdls[g_cur].vhRelay, reinterpret_cast<void*>(&viceHookDetour));
-    jumpTo(g_sdls[g_cur].fn, g_sdls[g_cur].vhRelay);
-}
-static void vhOff() { memcpy(g_sdls[g_cur].fn, kPlain, 8); }
-static bool hookOn() { return g_cur >= 0 && g_sdls[g_cur].fn[0] == 0xE9; }
-static uint8_t* leadsTo() {
-    int32_t rel;
-    memcpy(&rel, g_sdls[g_cur].fn + 1, 4);
-    return g_sdls[g_cur].fn + 5 + rel;
-}
-
-// ---- another plugin with a filter of its own, on the jump
-//
-// It hooks the jump, whatever that leads to, looks at it again every two seconds, and hooks again over whatever it
-// finds there, through the relay it made the first time. (Two of these in one game call each other for ever; that
-// is why this plugin isn't one of them.) Loaded again it is a new module, with a new relay.
-template <int N>
-struct Naive {
-    static inline SdlButtonFn next = nullptr;
-    static inline uint8_t* relay = nullptr;
-    static inline uint8_t* target = nullptr;
-    static inline HMODULE sdl = nullptr;
-    static inline uint64_t oldHead = 0, newHead = 0;
-    static inline bool loaded = false, hooked = false;
-    static inline int calls = 0, loads = 0;
-    static inline ULONGLONG nextLook = 0;
-
-    static bool filter(void* pad, int button) {  // keeps button N from the game
-        calls++;
-        if (!loaded) g_dead = true;
-        if (++g_depth > 200) {
-            g_loop = true, --g_depth;
-            return false;
-        }
-        const bool down = next ? next(pad, button) : false;
-        --g_depth;
-        return button == N ? false : down;
-    }
-    static bool load(const wchar_t* file) {
-        if (loads >= 16) return false;  // (the test has that many relays for it)
-        loaded = true, hooked = false, next = nullptr, nextLook = 0;
-        relay = g_page + (N == 1 ? 0x800 : 0xC00) + 0x40 * loads++;
-        relayTo(relay, reinterpret_cast<void*>(&filter));
-        // (the first of the two keeps its relay read-only, as a careful plugin does)
-        range(relay, nullptr, false, nullptr, 14, N == 1);
-        range(reinterpret_cast<void*>(&filter), reinterpret_cast<void*>(uintptr_t(0x9000 + N)), false, file);
-        return true;
-    }
-    static bool tryHook() {
-        HMODULE m = GetModuleHandleW(L"SDL3.dll");
-        auto* fn = m ? static_cast<uint8_t*>(GetProcAddress(m, "SDL_GetGamepadButton")) : nullptr;
-        if (!fn || fn[0] != 0xE9) return false;
-        uint64_t head;
-        memcpy(&head, fn, 8);
-        int32_t rel;
-        memcpy(&rel, fn + 1, 4);
-        next = reinterpret_cast<SdlButtonFn>(fn + 5 + rel);
-        uint8_t bytes[8];
-        memcpy(bytes, &head, 8);
-        const int32_t ours = static_cast<int32_t>(relay - (fn + 5));
-        memcpy(bytes + 1, &ours, 4);
-        memcpy(&newHead, bytes, 8);
-        memcpy(fn, &newHead, 8);
-        target = fn, sdl = m, oldHead = head, hooked = true;
-        return true;
-    }
-    static bool stillHooked() {
-        if (GetModuleHandleW(L"SDL3.dll") != sdl) return false;
-        uint64_t head;
-        memcpy(&head, target, 8);
-        return head == newHead;
-    }
-    static void look(ULONGLONG now) {
-        if (!loaded || now < nextLook) return;
-        if (hooked && !stillHooked()) hooked = false;
-        if (!hooked) tryHook();
-        nextLook = now + (hooked ? 2000 : 500);
-    }
-    static void handler() {  // before it is unloaded: its jump comes off, if it is still its own
-        if (!loaded) return;
-        if (hooked && stillHooked()) memcpy(target, &oldHead, 8);
-        hooked = false;
-    }
-    static void gone() {  // its code is gone; the relay it made stays
-        if (!loaded) return;
-        loaded = hooked = false;
-        range(reinterpret_cast<void*>(&filter), nullptr, true, nullptr);
-    }
-    static void unload() { handler(), gone(); }
-};
-using Other = Naive<1>;   // keeps Circle
-using Other2 = Naive<2>;  // another such plugin: keeps Square
-
-// ---- a plugin that stands in another plugin's relay with its bare filter
-//
-// It knows one other plugin (Other), waits for that one's jump, and puts its own filter's address into that one's
-// relay, with the address that was there as its next. Before it is unloaded it takes its address out again, but only
-// if it is still the one there. (This is how the old Vice Bike plugin stood in line.)
-struct Bare {
-    static inline SdlButtonFn next = nullptr;
-    static inline uint8_t* relay = nullptr;
-    static inline uint8_t* target = nullptr;
-    static inline HMODULE sdl = nullptr;
-    static inline uint64_t old = 0;
-    static inline bool loaded = false, hooked = false;
-    static inline int calls = 0;
-    static inline ULONGLONG nextLook = 0;
-
-    static bool filter(void* pad, int button) {  // keeps Triangle (3) from the game
-        calls++;
-        if (!loaded) g_dead = true;
-        if (++g_depth > 200) {
-            g_loop = true, --g_depth;
-            return false;
-        }
-        const bool down = next ? next(pad, button) : false;
-        --g_depth;
-        return button == 3 ? false : down;
-    }
-    static void load(const wchar_t* file) {
-        loaded = true, hooked = false, next = nullptr, nextLook = 0, relay = nullptr;
-        range(reinterpret_cast<void*>(&filter), reinterpret_cast<void*>(uintptr_t(0x9100)), false, file);
-    }
-    static bool tryJoin() {
-        if (!Other::loaded) return false;  // (it hooks the jump itself then, as Naive does: not played here)
-        HMODULE m = GetModuleHandleW(L"SDL3.dll");
-        auto* fn = m ? static_cast<uint8_t*>(GetProcAddress(m, "SDL_GetGamepadButton")) : nullptr;
-        if (!fn || fn[0] != 0xE9) return false;
-        int32_t rel;
-        memcpy(&rel, fn + 1, 4);
-        uint8_t* t = fn + 5 + rel;
-        static const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        if (memcmp(t, jmp, 6) != 0) return false;
-        const uint64_t hk = slotOf(t), mine = reinterpret_cast<uint64_t>(&filter);
-        if (hk != mine && hk != reinterpret_cast<uint64_t>(&Other::filter)) return false;
-        if (hk != mine) {
-            next = reinterpret_cast<SdlButtonFn>(hk);
-            memcpy(t + 6, &mine, 8);
-            old = hk;
-        }
-        relay = t, target = fn, sdl = m, hooked = true;
-        return true;
-    }
-    static bool stillHooked() {
-        if (GetModuleHandleW(L"SDL3.dll") != sdl || target[0] != 0xE9) return false;
-        int32_t rel;
-        memcpy(&rel, target + 1, 4);
-        return target + 5 + rel == relay && slotOf(relay) == reinterpret_cast<uint64_t>(&filter);
-    }
-    static void look(ULONGLONG now) {
-        if (!loaded || now < nextLook) return;
-        if (hooked && !stillHooked()) hooked = false, relay = nullptr;
-        if (!hooked) tryJoin();
-        nextLook = now + (hooked ? 2000 : 500);
-    }
-    static void handler() {
-        if (!loaded || !hooked) return;
-        hooked = false;
-        if (slotOf(relay) == reinterpret_cast<uint64_t>(&filter)) memcpy(relay + 6, &old, 8);
-        relay = nullptr;
-    }
-    static void gone() {
-        if (!loaded) return;
-        loaded = hooked = false;
-        range(reinterpret_cast<void*>(&filter), nullptr, true, nullptr);
-    }
-};
-
-// ---- this plugin, and its twin
-
-static bool g_wLoaded, g_twinLoaded;
-// Loaded: a new module, that knows nothing of what one before it left behind.
-#define FRESH(ns)                                                                              \
-    do {                                                                                       \
-        ns::g_hooked.store(false), ns::g_next.store(nullptr), ns::g_inside.store(0);           \
-        ns::g_calls.store(0), ns::g_circle.store(false), ns::g_saidCircle = false;             \
-        ns::g_quietSince = 0, ns::g_callsSeen = 0, ns::g_joinedAt = 0;                         \
-        ns::g_backAt = ns::g_backOld = 0, ns::g_backs = 0, ns::g_saidBack = false;             \
-        ns::g_live = nullptr, ns::g_spare = nullptr, ns::g_at = ns::g_atOld = 0;               \
-        ns::g_sdl = nullptr, ns::g_target = nullptr, ns::g_bareSince = 0, ns::g_recCount = 0;  \
-        for (auto& page : ns::g_pages) page = nullptr;                                         \
-        ns::g_saidUnknown = ns::g_saidNoFn = ns::g_saidNoRecord = false;                       \
-        ns::g_nextLook = 0, ns::g_waits = 0;                                                   \
-        ns::g_hide.store(0), ns::g_stateAt.store(0);                                           \
-        ns::pLog = keepLog, ns::pEmit = keepEvent;                                             \
-    } while (0)
-namespace main_ {  // (the first copy's names, to say which of the two is meant)
-using ::g_hooked, ::g_next, ::g_inside, ::g_live, ::g_spare, ::g_at, ::g_atOld, ::g_sdl, ::g_target, ::g_bareSince;
-using ::g_recCount, ::g_pages, ::g_saidUnknown, ::g_saidNoFn, ::g_saidNoRecord, ::g_nextLook, ::g_waits, ::g_hide;
-using ::g_stateAt, ::pLog, ::pEmit, ::g_calls, ::g_circle, ::g_saidCircle, ::g_quietSince, ::g_callsSeen;
-using ::g_joinedAt, ::g_backAt, ::g_backOld, ::g_backs, ::g_saidBack;
-}
-static void wLoad() { FRESH(main_); g_wLoaded = true; }
-static void wUnload() { ::onUnload(); g_wLoaded = false; }
-static void twinLoad() { FRESH(twin); g_twinLoaded = true; }
-static void twinUnload() { twin::onUnload(); g_twinLoaded = false; }
-static uint64_t wRecord() { return reinterpret_cast<uint64_t>(::g_live); }
-
-// The Lua mods say what to keep from the game: this plugin R3 (8), its twin L1 (9).
-static void states() {
-    onState("vicewheelie:state", "{\"hide\":256}", nullptr);
-    twin::onState("vicewheelie:state", "{\"hide\":512}", nullptr);
-}
-
-struct Read;
-static Read readButton(int button);
-static bool g_pad = true;  // a pad is connected: the game reads it all the time
-static bool g_tickBad;     // one of those reads went in a circle or into a plugin that is gone
-
-// Time goes by: every plugin's script takes its turns, in the order given, and the game reads the pad.
-static int g_order[5] = {0, 1, 2, 3, 4};
-static void tick();
-static void run(ULONGLONG ms) {
-    for (ULONGLONG t = 0; t < ms; t += 100) {
-        g_testNow += 100;
-        for (int who : g_order) {
-            if (who == 0 && g_wLoaded) ::step(g_testNow);
-            if (who == 1 && g_twinLoaded) twin::step(g_testNow);
-            if (who == 2) Other::look(g_testNow);
-            if (who == 3) Other2::look(g_testNow);
-            if (who == 4) Bare::look(g_testNow);
-        }
-        if (g_pad) tick();
-    }
-}
-
-// One read of a button by the game, and who it went through.
-struct Read {
-    bool down = false;
-    int vh = 0, w = 0, twin = 0, other = 0, other2 = 0, bare = 0;
-    bool loop = false, dead = false;
-};
-static Read readButton(int button) {
-    Read r;
-    if (g_cur < 0 || !g_testButtonFn) return r;
-    g_depth = 0, g_loop = g_dead = false, g_vhCalls = 0;
-    const uint32_t w = ::g_reads[button].load(), t = twin::g_reads[button].load();
-    const int o = Other::calls, o2 = Other2::calls, b = Bare::calls;
-    states();
-    r.down = reinterpret_cast<bool (*)(void*, int)>(g_testButtonFn)(nullptr, button);
-    r.vh = g_vhCalls, r.w = static_cast<int>(::g_reads[button].load() - w);
-    r.twin = static_cast<int>(twin::g_reads[button].load() - t);
-    r.other = Other::calls - o, r.other2 = Other2::calls - o2, r.bare = Bare::calls - b;
-    r.loop = g_loop;
-    r.dead = g_dead || (r.w && !g_wLoaded) || (r.twin && !g_twinLoaded);
-    return r;
-}
-
-static void tick() {
-    const Read r = readButton(4);
-    if (r.loop || r.dead) g_tickBad = true;
-}
-
-// What must hold whatever happened before: a read ends, goes through nobody twice and into nobody who is gone,
-// reaches ViceHook's hook once when that is on, and comes back as the filters it went through say.
-static bool sound(const char* when) {
-    bool ok = !g_tickBad;
-    if (g_tickBad) printf("FAIL %s: a read while time went by went in a circle or into a plugin that is gone\n", when);
-    g_tickBad = false;
-    for (int button : {1, 2, 3, 4, 8, 9}) {
-        const Read r = readButton(button);
-        const bool once = r.w <= 1 && r.twin <= 1 && r.other <= 1 && r.other2 <= 1 && r.bare <= 1;
-        const bool reaches = hookOn() ? r.vh == 1 : r.vh == 0;
-        bool want = true;
-        if (button == 8 && r.w) want = false;
-        if (button == 9 && r.twin) want = false;
-        if (button == 1 && r.other) want = false;
-        if (button == 2 && r.other2) want = false;
-        if (button == 3 && r.bare) want = false;
-        if (g_cur < 0) want = false;
-        if (r.loop || r.dead || !once || !reaches || r.down != want || ::g_inside.load() || twin::g_inside.load()) {
-            printf("FAIL %s: button %d: loop %d dead %d, through ViceHook %d, this %d, twin %d, other %d, other2 %d, "
-                   "bare %d, read %d want %d\n", when, button, r.loop, r.dead, r.vh, r.w, r.twin, r.other, r.other2,
-                   r.bare, r.down, want);
-            ok = false;
-        }
-    }
-    g_checks++;
-    if (!ok) g_failed++;
-    return ok;
-}
-// A read of BUTTON goes through just these, once each, and on to ViceHook's hook.
-static bool through(int button, bool w, bool twinIn, bool other, bool other2, bool bare = false) {
-    const Read r = readButton(button);
-    return !r.loop && !r.dead && r.w == (w ? 1 : 0) && r.twin == (twinIn ? 1 : 0) && r.other == (other ? 1 : 0) &&
-           r.other2 == (other2 ? 1 : 0) && r.bare == (bare ? 1 : 0) && r.vh == (hookOn() ? 1 : 0);
-}
-
-// Everything as at the start of a game: no SDL3.dll, no plugin loaded, nothing left of the game before.
-static void fresh() {
-    Other::gone(), Other2::gone(), Bare::gone();
-    Other::loads = Other2::loads = 0;
-    g_wLoaded = g_twinLoaded = false;
-    sdlUnload();
-    memset(g_page, 0xCC, 4096);
-    for (auto& s : g_sdls) memcpy(s.fn, kPlain, 8);
-    g_testPoolUsed = 0;
-    g_log.clear(), g_events.clear();
-    for (int i = 0; i < 5; i++) g_order[i] = i;
-    g_pad = true, g_tickBad = false;
-}
-
-// An executable page within 2 GB of the test's code.
-static uint8_t* pageNear(void* code) {
+// An executable page within 2 GB of the test's code, holding SDL's stand-in at an 8-byte aligned address.
+static uint8_t* sdlNear(void* code) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(code) & ~uintptr_t(0xFFFF);
     for (uintptr_t i = 64; i < 0x7000; i++) {
         void* p = VirtualAlloc(reinterpret_cast<void*>(base + i * 0x10000), 4096, MEM_RESERVE | MEM_COMMIT,
@@ -427,759 +53,1745 @@ static uint8_t* pageNear(void* code) {
     return nullptr;
 }
 
-// ViceHook reloads its plugins (the Insert key): every plugin's unload handler runs first, then every plugin's
-// code goes. WHO: the plugins in the order ViceHook has them (0 this, 1 twin, 2 Other, 3 Other2, 4 Bare). The game
-// goes on reading the pad all the while.
-static bool reloadAll(const int* who, int n, const char* when) {
-    bool ok = true;
-    for (int i = 0; i < n; i++) {
-        if (who[i] == 0 && g_wLoaded) ::onUnload();
-        if (who[i] == 1 && g_twinLoaded) twin::onUnload();
-        if (who[i] == 2) Other::handler();
-        if (who[i] == 3) Other2::handler();
-        if (who[i] == 4) Bare::handler();
-        ok = sound(when) && ok;
+static void jumpTo(uint8_t* at, void* to) {  // E9 rel32, then the rest of a function's first 8 bytes
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<uint8_t*>(to) - (at + 5));
+    at[0] = 0xE9;
+    memcpy(at + 1, &rel, 4);
+    at[5] = 0xCC, at[6] = 0xCC, at[7] = 0xCC;
+}
+
+static void state(const char* json) { onState("vwheelie:state", json, nullptr); }
+
+// ---- the game's own gearbox
+
+static uint8_t* g_image;          // the stand-in game image
+constexpr size_t kImageSize = 0x0B06D000;
+static uint8_t g_vehicle[0x100];  // a CVehicle: its ECS handle at +0x9C
+static uint8_t g_c10[0x200];      // its handling component: the gearbox at +0x10
+static uint8_t* const g_gb = g_c10 + 0x10;
+static uint8_t g_other[0x200];    // a traffic car's gearbox
+static float g_ratios[8];
+static int g_updates, g_lowSeen, g_highSeen, g_wants = 6;
+static bool g_updateCaps;  // the game's update sets a limit of its own during the call
+
+static void* guidToVehicle(const Ent* e) { return e->a == 77 ? g_vehicle : nullptr; }
+static void* vehicleToC10(uint32_t ecs) { return ecs == 0x51 ? g_c10 : nullptr; }
+// the game's update: it wants a gear (g_wants) and takes the nearest one inside the limits
+static float gameUpdate(void* gb, float, float, float, float, uint8_t a6, float a7, float, float, float, float,
+                        float, float, float a14) {
+    auto* p = static_cast<uint8_t*>(gb);
+    g_updates++;
+    g_lowSeen = i32(p, kLowest), g_highSeen = i32(p, kHighest);
+    const int32_t want = g_wants > g_highSeen ? g_highSeen : (g_wants < g_lowSeen ? g_lowSeen : g_wants);
+    setI32(p, kEngaged, want);
+    if (g_updateCaps) setI32(p, kHighest, 4);
+    return a6 + a7 + a14;
+}
+static void absJump(uint8_t* at, void* to) {  // mov rax, to; jmp rax
+    at[0] = 0x48, at[1] = 0xB8;
+    memcpy(at + 2, &to, 8);
+    at[10] = 0xFF, at[11] = 0xE0;
+}
+static int g_installs, g_removes;
+static bool g_refuse, g_noOriginal;
+static int fakeHookInstall(HMODULE, void* target, void*, void** original, const void* expected, int n) {
+    if (g_refuse || memcmp(target, expected, n) != 0) return 0;
+    if (!g_noOriginal) *original = reinterpret_cast<void*>(&gameUpdate);
+    g_installs++;
+    return 5;
+}
+static BOOL fakeHookRemove(int id) { return g_removes += id == 5, TRUE; }
+static int g_asks;         // ViceHook's guarded reads so far
+static bool g_refuseRead;  // the memory asked about isn't there
+static BOOL fakeMemRead(const void* at, void* out, size_t n) {
+    g_asks++;
+    if (!at || g_refuseRead) return FALSE;
+    memcpy(out, at, n);
+    return TRUE;
+}
+// Windows' quick question about pages (K32QueryWorkingSetEx), as the test has it answer
+enum Quick { QUICK_YES, QUICK_LARGE, QUICK_AWAY, QUICK_NOACCESS, QUICK_GUARD, QUICK_BAD, QUICK_FAILS };
+static Quick g_quick;
+static int g_quickCalls, g_quickPages, g_quickBad = -1;  // calls so far; pages in the last; which page of it isn't there
+static BOOL fakePages(HANDLE, PVOID info, DWORD bytes) {
+    auto* ws = static_cast<PSAPI_WORKING_SET_EX_INFORMATION*>(info);
+    const DWORD count = bytes / sizeof(*ws);
+    g_quickCalls++, g_quickPages = static_cast<int>(count);
+    if (g_quick == QUICK_FAILS) return FALSE;
+    for (DWORD i = 0; i < count; i++) {
+        if (reinterpret_cast<uintptr_t>(ws[i].VirtualAddress) & 4095) g_quickPages = -1;  // (not asked by the page)
+        auto& v = ws[i].VirtualAttributes;
+        v.Valid = g_quick != QUICK_AWAY && static_cast<int>(i) != g_quickBad;
+        v.LargePage = g_quick == QUICK_LARGE, v.Bad = g_quick == QUICK_BAD;
+        v.Win32Protection = g_quick == QUICK_NOACCESS ? PAGE_NOACCESS
+                            : g_quick == QUICK_GUARD ? PAGE_READWRITE | PAGE_GUARD : PAGE_READWRITE;
     }
-    for (int i = 0; i < n; i++) {
-        if (who[i] == 0) g_wLoaded = false;
-        if (who[i] == 1) g_twinLoaded = false;
-        if (who[i] == 2) Other::gone();
-        if (who[i] == 3) Other2::gone();
-        if (who[i] == 4) Bare::gone();
-        ok = sound(when) && ok;
+    return TRUE;
+}
+static int g_writes;
+static BOOL fakeMemWrite(void* at, const void* from, size_t n) {
+    g_writes++;
+    memcpy(at, from, n);
+    return TRUE;
+}
+static void* fakeGameBase() { return g_image; }
+static uint32_t g_stamp = 1794606036u;
+static const char* g_buildName = "Xbox Series 1.0.2.1";
+static uint32_t fakeGameVersion() { return g_stamp; }
+static int fakeBuildName(char* out, int cap) {
+    snprintf(out, cap, "%s", g_buildName);
+    return static_cast<int>(strlen(g_buildName));
+}
+static char g_json[256], g_viewJson[256], g_chasedJson[256], g_helloJson[384], g_spentJson[400], g_logged[4096];
+static int g_viewSaid, g_chasedSaid, g_spentSaid;
+static BOOL fakeEmit(const char* name, const char* json) {
+    if (strcmp(name, "vwheelie:gearbox") == 0) snprintf(g_json, sizeof(g_json), "%s", json);
+    if (strcmp(name, "vwheelie:view") == 0) snprintf(g_viewJson, sizeof(g_viewJson), "%s", json), g_viewSaid++;
+    if (strcmp(name, "vwheelie:chased") == 0) snprintf(g_chasedJson, sizeof(g_chasedJson), "%s", json), g_chasedSaid++;
+    if (strcmp(name, "vwheelie:plugin") == 0) snprintf(g_helloJson, sizeof(g_helloJson), "%s", json);
+    if (strcmp(name, "vwheelie:spent") == 0) snprintf(g_spentJson, sizeof(g_spentJson), "%s", json), g_spentSaid++;
+    return TRUE;
+}
+static void fakeLog(const char* line) {
+    if (strlen(g_logged) > sizeof(g_logged) / 2) g_logged[0] = 0;
+    const size_t n = strlen(g_logged);
+    snprintf(g_logged + n, sizeof(g_logged) - n, "%s\n", line);
+}
+static void gearboxIs(uint8_t* gb, int count, int first, int reverse, int engaged, int lo, int hi) {
+    memset(gb, 0, 0x100);
+    setI32(gb, kCount, count), setI32(gb, kFirst, first), setI32(gb, kReverse, reverse);
+    setI32(gb, kEngaged, engaged), setI32(gb, kLowest, lo), setI32(gb, kHighest, hi);
+    const float* r = g_ratios;
+    memcpy(gb + kRatios, &r, 8);
+}
+static float update(uint8_t* gb) {
+    return hkGearbox(gb, 0.5f, 90.f, 700.f, 350.f, 1, 2.f, 0, 0, 0, 0, 0, 0, 4.f);
+}
+static const char* tryGearboxHook() {  // as on a fresh load
+    g_hookWhy = nullptr, g_hookId = 0, g_original = nullptr;
+    return hookGearbox();
+}
+static bool has(const char* text, const char* part) { return text && strstr(text, part) != nullptr; }
+
+static void gearboxTests() {
+    g_image = static_cast<uint8_t*>(mmap(nullptr, kImageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    if (g_image == MAP_FAILED) {
+        CHECK(false, "memory for the stand-in game image");
+        return;
     }
-    return ok;
-}
+    uint8_t* fn = g_image + kGearboxUpdate;
+    memcpy(fn, kGearboxHead, 8);
+    absJump(g_image + kGuidToVehicle, reinterpret_cast<void*>(&guidToVehicle));
+    absJump(g_image + kVehicleToC10, reinterpret_cast<void*>(&vehicleToC10));
+    const uint32_t ecs = 0x51;
+    memcpy(g_vehicle + 0x9C, &ecs, 4);
+    gearboxIs(g_gb, 7, 1, 0, 1, 0, 6);  // a road car: reverse, six forward gears
+    gearboxIs(g_other, 7, 1, 0, 1, 0, 6);
+    pHookInstall = fakeHookInstall, pHookRemove = fakeHookRemove, pMemRead = fakeMemRead, pGameBase = fakeGameBase;
+    pGameVersion = fakeGameVersion, pGameBuildName = fakeBuildName, pEmit = fakeEmit, pLog = fakeLog;
+    const Ent car{77, 0};
 
-// ---- the tests
+    // what keeps the hook out
+    g_stamp = 123, g_buildName = "Xbox Series 1.0.3.0";
+    CHECK(has(tryGearboxHook(), "isn't 1.0.2.1") && !g_installs, "another game build: not hooked");
+    CHECK(has(g_logged, "Xbox Series 1.0.3.0, timestamp 123"), "and the log says what ViceHook calls this build");
+    g_stamp = 1794606036u, g_buildName = "";
+    CHECK(hookGearbox() != nullptr && !g_installs, "asked once a load: the answer stays");
+    fn[0] = 0x48;
+    CHECK(has(tryGearboxHook(), "isn't where") && !g_installs, "the update starts with other bytes: not hooked");
+    fn[0] = 0xE9;
+    CHECK(has(tryGearboxHook(), "another mod") && !g_installs, "a jump there already: another mod's, not hooked");
+    memcpy(fn, kGearboxHead, 8);
+    g_image[kVehicleToC10] = 0xCC;
+    CHECK(has(tryGearboxHook(), "from a car to its gearbox") && !g_installs, "no function where one is called");
+    absJump(g_image + kVehicleToC10, reinterpret_cast<void*>(&vehicleToC10));
+    g_refuse = true;
+    CHECK(has(tryGearboxHook(), "refused") && !g_installs, "ViceHook refuses the hook: said so");
+    g_refuse = false, g_noOriginal = true;
+    CHECK(has(tryGearboxHook(), "no way to call") && g_removes == 1, "no original to call: the hook comes out again");
+    g_noOriginal = false;
+    g_updates = 0;
+    CHECK(update(g_gb) == 0.f && g_updates == 0, "the detour with no original to call yet: a step skipped, no crash");
 
-// This plugin alone: how it stands at ViceHook's hook, and what the filter keeps from the game.
-static void alone() {
-    fresh();
-    wLoad();
-    run(1000);
-    CHECK(!g_hooked.load() && !g_live, "waits while SDL3.dll isn't loaded");
-    sdlLoad(0);
-    run(1000);
-    CHECK(!g_hooked.load(), "waits while ViceHook hasn't hooked SDL_GetGamepadButton");
-    CHECK(readButton(8).down, "and the game's read is as it was");
-    vhHook();
-    const uint64_t bare = headOf(0);
-    run(2000);
-    CHECK(!g_hooked.load() && slotOf(g_sdls[0].vhRelay) == reinterpret_cast<uint64_t>(&viceHookDetour),
-          "ViceHook's hook isn't joined at once: another plugin may be on its way");
-    run(1500);
-    CHECK(g_hooked.load() && g_live, "then this plugin stands in line at it");
-    CHECK(headOf(0) == bare, "the jump at the function is untouched: no code is changed");
-    CHECK(slotOf(g_sdls[0].vhRelay) == wRecord() && g_at == reinterpret_cast<uint64_t>(g_sdls[0].vhRelay),
-          "one address changed: the one in ViceHook's relay, which leads to this plugin's record now");
-    CHECK((wRecord() & 63) == 0 && memcmp(g_live + 16, "ViceRly1", 8) == 0, "the record is marked as one");
-    CHECK(g_testProtects == 0, "no memory protection was changed for it");
-    CHECK(logged("in front of ViceHook's hook"), "it says so in the log");
-    CHECK(!g_events.empty() && g_events.back() == "vicewheelie:plugin {\"version\":2,\"build\":\"" MG_VERSION_STR
-          "\",\"hooked\":true,\"pad\":0,\"gradient\":true,\"styled\":true}", "and to the Lua mod");
+    // the build known by its name alone, then by its timestamp alone
+    g_stamp = 5, g_buildName = "Xbox Series 1.0.2.1";
+    CHECK(tryGearboxHook() == nullptr, "hooked: the build known by name");
+    g_stamp = 1794606036u, g_buildName = "";
+    CHECK(tryGearboxHook() == nullptr && g_original == reinterpret_cast<void*>(&gameUpdate),
+          "hooked: the build known by its timestamp");
 
-    g_hide.store(0);
-    g_depth = 0, g_vhCalls = 0;
-    auto button = reinterpret_cast<bool (*)(void*, int)>(g_testButtonFn);
-    CHECK(button(nullptr, 1) == true && g_vhCalls == 1, "nothing hidden yet: ViceHook still sees and answers");
-    onState("vicewheelie:state", "{\"hide\":6}", nullptr);
-    g_vhCalls = 0;
-    const uint32_t kept1 = g_kept[1].load(), kept2 = g_kept[2].load(), kept0 = g_kept[0].load();
-    CHECK(button(nullptr, 1) == false, "Circle (bit 1) hidden from the game");
-    CHECK(button(nullptr, 2) == false, "Square (bit 2) hidden from the game");
-    CHECK(button(nullptr, 0) == true, "Cross still reaches the game");
-    CHECK(g_vhCalls == 3, "ViceHook's detour still ran for each read");
-    CHECK(g_kept[1].load() == kept1 + 1 && g_kept[2].load() == kept2 + 1 && g_kept[0].load() == kept0,
-          "the kept presses are counted");
-    g_testNow += 399;
-    CHECK(button(nullptr, 1) == false, "still hidden 0.4 s after the last state");
-    g_testNow += 2;
-    CHECK(button(nullptr, 1) == true, "back to the game once the states stop");
-    onState("vicewheelie:state", "{\"hide\":0}", nullptr);
-    CHECK(button(nullptr, 1) == true, "the mod off: nothing hidden");
-    onState("vicewheelie:state", "{\"hide\":-1}", nullptr);
-    CHECK(g_hide.load() == 0u, "bad values are ignored");
-    onState("vicewheelie:state", "{\"hide\":\"x\"}", nullptr);
-    CHECK(g_hide.load() == 0u, "text where a number should be is ignored");
-    onState("vicewheelie:state", "{\"cap\":1e9,\"hide\":2}", nullptr);
-    CHECK(g_hide.load() == 2u, "anything else in the message is ignored");
-    onState("vicewheelie:state", "garbage", nullptr);
-    CHECK(g_hide.load() == 0u, "not JSON: nothing hidden");
-    onState("vicewheelie:state", "{\"hide\":256}", nullptr);
-    CHECK(button(nullptr, 8) == false && button(nullptr, 7) == true, "R3 kept, L3 not");
-    CHECK(button(nullptr, -1) == false && button(nullptr, 40) == true, "a button SDL doesn't have is passed on as it is");
-    CHECK(g_inside.load() == 0, "no read is left counted as inside the filter");
+    // the player's car: found, and what the mod is told
+    state("{\"cap\":0,\"hide\":0,\"gear\":3,\"native\":1}");
+    g_testNow += 150;
+    nativeTick(car, true, g_testNow);
+    CHECK(g_gearbox.load() == g_gb, "the player's gearbox is found");
+    CHECK(has(g_json, "\"ok\":true,\"count\":6,\"gear\":1"), "the mod is told: six gears, in first");
 
-    // nothing changes while it is in: a look every two seconds leaves everything as it is
-    const uint64_t record = wRecord();
-    run(10000);
-    CHECK(headOf(0) == bare && slotOf(g_sdls[0].vhRelay) == record && g_recCount == 1, "ten seconds on: nothing moved");
+    // the held gear: both limits on it for the call, put back after it
+    CHECK(update(g_gb) == 7.f, "the update's arguments and result pass through");
+    CHECK(g_lowSeen == 3 && g_highSeen == 3, "the game may only pick third during the call");
+    CHECK(i32(g_gb, kEngaged) == 3, "and takes it");
+    CHECK(i32(g_gb, kLowest) == 0 && i32(g_gb, kHighest) == 6, "the limits are back as they were after it");
+    update(g_other);
+    CHECK(g_lowSeen == 0 && g_highSeen == 6 && i32(g_other, kEngaged) == 6, "a traffic car's gearbox is left alone");
+    state("{\"cap\":0,\"hide\":0,\"gear\":1,\"native\":1}");
+    g_wants = 0;
+    update(g_gb);
+    CHECK(g_lowSeen == 0 && g_highSeen == 1 && i32(g_gb, kEngaged) == 0, "held in first, reverse stays allowed");
+    g_wants = 6;
+    state("{\"cap\":0,\"hide\":0,\"gear\":9,\"native\":1}");
+    update(g_gb);
+    CHECK(g_lowSeen == 6 && g_highSeen == 6, "a gear over the top one: the top one");
+    setI32(g_gb, kHighest, 2);
+    state("{\"cap\":0,\"hide\":0,\"gear\":5,\"native\":1}");
+    update(g_gb);
+    CHECK(g_lowSeen == 2 && g_highSeen == 2 && i32(g_gb, kHighest) == 2, "the game's own cap on the gears wins");
+    setI32(g_gb, kHighest, 6), setI32(g_gb, kLowest, 1);
+    state("{\"cap\":0,\"hide\":0,\"gear\":1,\"native\":1}");
+    update(g_gb);
+    CHECK(g_lowSeen == 1 && g_highSeen == 1, "reverse the game itself doesn't allow isn't opened");
+    setI32(g_gb, kLowest, 0);
+    state("{\"cap\":0,\"hide\":0,\"gear\":2,\"native\":1}");
+    g_updateCaps = true;
+    update(g_gb);
+    CHECK(i32(g_gb, kHighest) == 4 && i32(g_gb, kLowest) == 0, "a limit the update set during the call is kept");
+    g_updateCaps = false;
+    setI32(g_gb, kHighest, 6);
 
-    // SDL3.dll loaded again somewhere else, and hooked by ViceHook: the plugin stands at the new hook
-    const size_t lines = g_log.size();
-    sdlLoad(1);
-    run(2100);
-    CHECK(!g_hooked.load(), "a new SDL3.dll: out of the old line");
-    CHECK(g_events.back().find("\"hooked\":false") != std::string::npos, "and the Lua mod is told");
-    CHECK(slotOf(g_sdls[0].vhRelay) == reinterpret_cast<uint64_t>(&viceHookDetour),
-          "the old relay has ViceHook's detour back");
-    vhHook();
-    run(4000);
-    CHECK(g_hooked.load() && through(8, true, false, false, false) && !readButton(8).down,
-          "in line at the new one, and filtering");
-    CHECK(wRecord() != record && g_recCount == 2, "with a new record");
-    g_vhCalls = 0;
-    const uint32_t before = g_reads[8].load();
-    CHECK(reinterpret_cast<bool (*)(void*, int)>(record)(nullptr, 8) && g_vhCalls == 1 && g_reads[8].load() == before,
-          "the record it left passes straight on to what came after it, not into the filter");
-    CHECK(g_log.size() > lines, "said in the log");
+    // nothing held: the mod silent, no gear asked for, the player out
+    g_testNow += 401;
+    update(g_gb);
+    CHECK(g_lowSeen == 0 && g_highSeen == 6, "0.4 s after the mod's last word the gearbox is the game's again");
+    state("{\"cap\":0,\"hide\":0,\"gear\":0,\"native\":1}");
+    update(g_gb);
+    CHECK(g_lowSeen == 0 && g_highSeen == 6, "no gear asked for: the game's own choice");
+    state("{\"cap\":0,\"hide\":0,\"gear\":4,\"native\":1}");
+    g_testNow += 150;
+    nativeTick(car, false, g_testNow);
+    update(g_gb);
+    CHECK(g_gearbox.load() == nullptr && g_highSeen == 6, "not driving: let go");
+    CHECK(g_holdGear.load() == 4, "(the gear to hold stays the mod's to set)");
+    state("{\"cap\":0,\"hide\":0,\"gear\":4,\"native\":0}");
+    g_testNow += 150;
+    nativeTick(car, true, g_testNow);
+    CHECK(g_gearbox.load() == nullptr, "the switch off: let go");
 
-    // (what ViceHook doesn't do, but a line must survive) the hook taken off and put on again in the same place
-    vhOff();
-    run(2100);
-    CHECK(sound("the hook off"), "the hook taken off: nothing is read through the line, nothing breaks");
-    vhHook();
-    run(6000);
-    CHECK(g_hooked.load() && through(8, true, false, false, false), "and in again when it is back, its relay made anew");
+    // cars it stays off
+    state("{\"cap\":0,\"hide\":0,\"gear\":2,\"native\":1}");
+    gearboxIs(g_gb, 2, 1, 0, 1, 0, 1);
+    g_testNow += 150;
+    nativeTick(car, true, g_testNow);
+    CHECK(g_gearbox.load() == nullptr && has(g_json, "\"ok\":false") && has(g_json, "one gear"), "a one-gear car");
+    gearboxIs(g_gb, 7, 1, 0, 1, 0, 6);
+    g_gb[kNoGears] = 1;
+    g_testNow += 150;
+    nativeTick(car, true, g_testNow);
+    CHECK(g_gearbox.load() == nullptr && has(g_json, "no gears"), "an electric car");
+    gearboxIs(g_gb, 7, 1, 0, 9, 0, 6);
+    g_testNow += 150;
+    nativeTick(car, true, g_testNow);
+    CHECK(g_gearbox.load() == nullptr && has(g_json, "doesn't look like a gearbox"), "something that isn't a gearbox");
+    g_testNow += 150;
+    nativeTick(Ent{5, 5}, true, g_testNow);
+    CHECK(g_gearbox.load() == nullptr && has(g_json, "no gearbox the mod can find"), "a car the game has no gearbox for");
+    CHECK(!strchr(strstr(g_json, "why\":\"") + 6, '\\') && strchr(strstr(g_json, "why\":\"") + 6, '"')[1] == '}',
+          "the reason is plain text inside the JSON");
 
-    // unloaded: ViceHook's relay is as ViceHook made it, and nothing leads into the plugin
-    const uint64_t last = wRecord();
-    wUnload();
-    CHECK(slotOf(g_sdls[1].vhRelay) == reinterpret_cast<uint64_t>(&viceHookDetour) && headOf(1) != 0 &&
-          leadsTo() == g_sdls[1].vhRelay, "unloaded: ViceHook's relay leads to its detour again");
-    CHECK(through(8, false, false, false, false) && readButton(8).down, "nothing filtered after that");
-    g_vhCalls = 0;
-    const uint32_t reads = g_reads[8].load();
-    CHECK(reinterpret_cast<bool (*)(void*, int)>(last)(nullptr, 8) && g_vhCalls == 1 && g_reads[8].load() == reads,
-          "and its record passes straight on to ViceHook's hook, for anything that still leads to it");
-    ::unhook();
-    CHECK(true, "a second unhook is harmless");
-    CHECK(sound("alone, after the unload"), "sound");
-}
-
-// With another plugin's filter on the jump first: this one stands in that plugin's relay, in front of its filter.
-static void otherFirst() {
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    wLoad();
-    g_order[0] = 2, g_order[2] = 0;  // the other plugin's script takes its turn first
-    const int protects = g_testProtects;
-    run(100);
-    CHECK(Other::hooked, "the other plugin has hooked the jump");
-    const uint64_t head = headOf(0);
-    run(600);
-    CHECK(g_hooked.load() && g_at == reinterpret_cast<uint64_t>(Other::relay), "this plugin stands in its relay");
-    CHECK(headOf(0) == head && leadsTo() == Other::relay, "the jump itself untouched");
-    CHECK(slotOf(Other::relay) == wRecord() && g_atOld == reinterpret_cast<uint64_t>(&Other::filter),
-          "its relay leads to this plugin's record, and this filter's next is its filter");
-    CHECK(g_testProtects == protects + 2, "its relay is read-only: made writable for the one write, and set back");
-    CHECK(logged("Other.asi has its filter on SDL_GetGamepadButton"), "the log names the plugin it found");
-    CHECK(through(8, true, false, true, false), "a read goes through both filters, once each");
-    CHECK(!readButton(8).down && !readButton(1).down && readButton(4).down, "R3 kept, the other's Circle kept, the rest read");
-    run(20000);
-    CHECK(g_recCount == 1 && Other::hooked && sound("in the other's relay, 20 s on"), "and it stays so");
-
-    // ViceHook hooks a new SDL3.dll, and the other plugin hooks that through the same relay
-    sdlLoad(1);
-    vhHook();
-    run(8000);
-    CHECK(Other::hooked && leadsTo() == Other::relay, "the other plugin hooks a new SDL3.dll through its relay");
-    CHECK(g_hooked.load() && through(8, true, false, true, false), "and this plugin is in that line too");
-    CHECK(sound("after the new SDL3.dll"), "sound");
-
-    // this plugin unloaded: the other's relay is its own again
-    wUnload();
-    CHECK(slotOf(Other::relay) == reinterpret_cast<uint64_t>(&Other::filter),
-          "unloaded: the other plugin's relay has its filter back");
-    CHECK(through(1, false, false, true, false) && readButton(8).down, "and only its filter is left");
-    CHECK(sound("after this plugin's unload"), "sound");
-}
-
-// This plugin at ViceHook's hook first, and another plugin that hooks over it later: it stays in the line, behind.
-static void otherLater() {
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    wLoad();
-    run(4000);
-    CHECK(g_hooked.load() && g_at == reinterpret_cast<uint64_t>(g_sdls[0].vhRelay), "alone, it stands at ViceHook's hook");
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    run(600);
-    CHECK(Other::hooked && leadsTo() == Other::relay, "another plugin hooks the jump over it");
-    run(30000);
-    CHECK(g_hooked.load() && g_recCount == 1 && g_at == reinterpret_cast<uint64_t>(g_sdls[0].vhRelay),
-          "this plugin does nothing about it");
-    CHECK(Other::hooked && leadsTo() == Other::relay, "so the other plugin's jump stays, and nobody hooks again");
-    CHECK(through(8, true, false, true, false), "a read goes through both, once each");
-    CHECK(sound("hooked over, 30 s on"), "sound");
-    // no pad is read: it can't tell hooked over from left out, and moves to the front after ten quiet seconds
-    g_pad = false;
-    run(9000);
-    CHECK(g_recCount == 1, "no read for nine seconds: still where it was");
-    run(4000);
-    CHECK(g_hooked.load() && g_recCount == 2 && g_at == reinterpret_cast<uint64_t>(Other::relay) &&
-          slotOf(g_sdls[0].vhRelay) == reinterpret_cast<uint64_t>(&viceHookDetour),
-          "no read for ten seconds: it moves to the front, into the other plugin's relay");
-    CHECK(through(8, true, false, true, false) && sound("moved to the front"), "a read still goes through both, once each");
-    CHECK(logged("no read has come through this filter for ten seconds"), "and the log says why");
-    run(30000);
-    CHECK(g_recCount == 2, "there it stays");
-    g_pad = true;
-
-    // a new SDL3.dll: both get in again, whoever is first
-    for (int first = 0; first < 2; first++) {
-        g_order[0] = first ? 2 : 0, g_order[2] = first ? 0 : 2;
-        sdlLoad(2 + first);
-        vhHook();
-        run(12000);
-        CHECK(g_hooked.load() && Other::hooked && through(8, true, false, true, false),
-              first ? "a new SDL3.dll, the other plugin's turn first: both in"
-                    : "a new SDL3.dll, this plugin's turn first: both in");
-        CHECK(sound("after a new SDL3.dll"), "sound");
-    }
-
-    // the other plugin unloaded while it is over this one: its jump comes off, this one is where it was
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    wLoad();
-    run(4000);
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    run(3000);
-    Other::unload();
-    CHECK(through(8, true, false, false, false), "the other plugin gone: this one is still at ViceHook's hook");
-    run(5000);
-    CHECK(g_hooked.load() && g_recCount == 1 && sound("after the other plugin's unload"), "and has not moved");
-    // this plugin unloaded while the other is over it: the other's reads still reach ViceHook
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    run(3000);
-    CHECK(through(8, true, false, true, false), "over it again");
-    wUnload();
-    CHECK(through(1, false, false, true, false) && readButton(8).down && !readButton(1).down,
-          "this plugin unloaded under the other: the other's reads still reach ViceHook");
-    run(5000);
-    CHECK(sound("after this plugin's unload"), "sound");
-}
-
-// The plugin this one stands in front of leaves: unloaded, or loaded again as a new module with a new relay.
-static void otherLeaves() {
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    wLoad();
-    g_order[0] = 2, g_order[2] = 0;
-    run(2000);
-    CHECK(g_at == reinterpret_cast<uint64_t>(Other::relay), "in the other plugin's relay");
-    // unloaded: its jump comes off, the jump is ViceHook's own again
-    Other::unload();
-    CHECK(through(8, false, false, false, false), "the other plugin unloaded: nothing in the line for now");
-    run(6000);
-    CHECK(g_hooked.load() && g_at == reinterpret_cast<uint64_t>(g_sdls[0].vhRelay) &&
-          through(8, true, false, false, false), "this plugin stands at ViceHook's hook itself then");
-    CHECK(logged("what came after this filter in the line is gone"), "and says why it moved");
-    CHECK(sound("after the other plugin left"), "sound");
-
-    // such a plugin loaded again, a new module with a new relay: this one stands in that
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    wLoad();
-    g_order[0] = 2, g_order[2] = 0;
-    run(2000);
-    Other::unload();
-    Other2::load(L"C:\\game\\mods\\Other.asi");
-    run(600);
-    CHECK(Other2::hooked, "the other plugin loaded again, on the jump with a new relay");
-    run(2100);
-    CHECK(g_hooked.load() && g_at == reinterpret_cast<uint64_t>(Other2::relay) &&
-          through(8, true, false, false, true), "this plugin leaves the old relay and stands in the new one");
-    CHECK(sound("after the other plugin's reload"), "sound");
-}
-
-// A plugin that stands in another's relay with its bare filter (the old Vice Bike plugin's way), and ViceHook's
-// plugin reload with all of them loaded.
-static void bareJoiner() {
-    static const int orders[6][3] = {{0, 2, 4}, {0, 4, 2}, {2, 0, 4}, {2, 4, 0}, {4, 0, 2}, {4, 2, 0}};
-    // it is there first: this plugin stands in front of it
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    Bare::load(L"C:\\game\\mods\\Bare.asi");
-    run(1500);
-    CHECK(Other::hooked && Bare::hooked && through(4, false, false, true, false, true),
-          "a plugin with its bare filter in the other plugin's relay");
-    wLoad();
-    run(1500);
-    CHECK(g_hooked.load() && through(8, true, false, true, false, true),
-          "this plugin stands in front of it: a read goes through all three, once each");
-    CHECK(!readButton(8).down && !readButton(3).down && !readButton(1).down && readButton(4).down,
-          "and each still keeps its own button from the game");
-    CHECK(logged("Bare.asi has its filter on SDL_GetGamepadButton"), "the log names it");
-    run(130000);
-    CHECK(sound("with the bare filter, two minutes on") && through(8, true, false, true, false, true) &&
-          g_recCount == 1, "two minutes on: the same, and nobody has moved");
-
-    // ViceHook's plugin reload, in every order of its plugin list, with the game reading the pad all the while
-    int good = 0;
-    for (const auto& o : orders) {
-        fresh();
-        sdlLoad(0);
-        vhHook();
-        Other::load(L"C:\\game\\mods\\Other.asi");
-        Bare::load(L"C:\\game\\mods\\Bare.asi");
-        run(1500);
-        wLoad();
-        run(3000);
-        bool ok = through(8, true, false, true, false, true);
-        ok = reloadAll(o, 3, "a plugin reload with the bare filter") && ok;
-        ok = through(4, false, false, false, false) && ok;  // only ViceHook's hook is left
-        // and they come back, as new modules
-        for (int k = 0; k < 3; k++) {
-            if (o[k] == 0) wLoad();
-            if (o[k] == 2) Other::load(L"C:\\game\\mods\\Other.asi");
-            if (o[k] == 4) Bare::load(L"C:\\game\\mods\\Bare.asi");
-        }
-        run(10000);
-        ok = sound("after the plugin reload") && g_hooked.load() && Other::hooked && ok;
-        ok = readButton(8).w == 1 && readButton(1).other == 1 && ok;
-        if (ok) good++;
-        else printf("     (order %d %d %d)\n", o[0], o[1], o[2]);
-    }
-    CHECK(good == 6, "ViceHook's plugin reload with all three loaded: no read goes wrong at any step, in every order, "
-                     "and they are back in the line after it");
-
-    // this plugin is there first: the bare one waits (the relay doesn't hold the filter it knows), and nothing breaks
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    wLoad();
-    run(3000);
-    Bare::load(L"C:\\game\\mods\\Bare.asi");
-    run(20000);
-    CHECK(!Bare::hooked && through(8, true, false, true, false, false) && sound("the bare filter second"),
-          "this plugin first: the bare one stays out, and the line is as it was");
-    static const int all[3] = {4, 2, 0};
-    CHECK(reloadAll(all, 3, "a plugin reload, the bare filter out"), "and a plugin reload is sound then too");
-}
-
-// Another plugin puts itself both in front of this filter and behind it: the line is a circle. The read is cut
-// short in this filter, not left to use up the stack.
-static void circle() {
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    wLoad();
-    g_order[0] = 2, g_order[2] = 0;
-    g_pad = false;
-    run(2000);
-    CHECK(g_at == reinterpret_cast<uint64_t>(Other::relay) && through(8, true, false, true, false),
-          "in front of the other plugin's filter");
-    // (as if the other plugin had put its filter in front again, with what it found there as its next)
-    Other::next = reinterpret_cast<SdlButtonFn>(wRecord());
-    uint64_t filter = reinterpret_cast<uint64_t>(&Other::filter);
-    memcpy(Other::relay + 6, &filter, 8);
-    const Read r = readButton(4);
-    CHECK(!r.loop && !r.down && r.vh == 0 && r.other == kTooDeep + 1 && g_inside.load() == 0,
-          "the circle is cut after 64 turns, in this filter: the read comes back");
-    CHECK(g_circle.load(), "and it is noted");
-    const uint64_t record = wRecord();
-    run(30000);
-    CHECK(logged("a circle through this filter"), "the log says so, and what to do");
-    CHECK(wRecord() == record && g_recCount == 1, "this filter stays exactly where it is");
-    const Read again = readButton(4);
-    CHECK(!again.loop && g_inside.load() == 0, "and every later read comes back too");
-    wUnload();
-    const Read after = readButton(4);
-    CHECK(!after.loop && !after.dead && after.w == 0 && after.other == 1 && !after.down,
-          "unloaded: its record says 'not pressed' and returns, so the other plugin doesn't call itself for ever");
-}
-
-// A plugin that sets its relay back each time this filter stands in it: left alone after three tries.
-static void setBack() {
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    wLoad();
-    g_order[0] = 2, g_order[2] = 0;
-    run(2000);
-    CHECK(g_at == reinterpret_cast<uint64_t>(Other::relay), "in the other plugin's relay");
-    int joins = 1;
-    for (int i = 0; i < 6; i++) {
-        relayTo(Other::relay, reinterpret_cast<void*>(&Other::filter));  // (it writes its relay anew)
-        run(4000);
-        if (g_hooked.load()) joins++;
-    }
-    CHECK(joins == 3 && !g_hooked.load() && g_recCount == 3, "set back each time: three tries, then it is left alone");
-    CHECK(logged("sets it back each time") && sound("set back"), "said in the log, and the line is sound");
-    CHECK(g_events.back().find("\"hooked\":false") != std::string::npos, "and the Lua mod knows");
-    run(120000);
-    CHECK(g_recCount == 3, "and it stays left alone");
-    // the line changes: a new SDL3.dll, hooked by ViceHook and by the other plugin through the same relay
-    sdlLoad(1);
-    vhHook();
-    run(8000);
-    CHECK(!g_hooked.load(), "the same relay with the same filter in it: still left alone");
-    Other::unload();
-    run(6000);
-    CHECK(g_hooked.load() && through(8, true, false, false, false), "the other plugin gone: in line at ViceHook's hook");
-    // a relay set back once in a while is stood in again each time
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    wLoad();
-    g_order[0] = 2, g_order[2] = 0;
-    run(2000);
-    bool ok = true;
-    for (int i = 0; i < 6; i++) {
-        run(70000);
-        relayTo(Other::relay, reinterpret_cast<void*>(&Other::filter));
-        run(4000);
-        ok = ok && g_hooked.load() && through(8, true, false, true, false);
-    }
-    CHECK(ok && g_recCount == 7, "set back once in a while (more than a minute apart): it stands in again each time");
-}
-
-// What it doesn't know it leaves alone.
-static void unknown() {
-    fresh();
-    sdlLoad(0);
-    static const uint8_t stub[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};  // somebody's hook that isn't a relay
-    memcpy(g_page + 0x900, stub, 6);
-    jumpTo(g_sdls[0].fn, g_page + 0x900);
-    wLoad();
-    const uint64_t head = headOf(0);
-    run(10000);
-    CHECK(!g_hooked.load() && headOf(0) == head, "a jump that leads to no relay is left alone");
-    CHECK(logged("in a way this plugin doesn't know"), "and the log says so");
-    run(125000);
-    CHECK(logged("has no hook this plugin can join") && g_events.back().find("\"hooked\":false") != std::string::npos,
-          "after two minutes it says so, and tells the Lua mod");
-    const size_t events = g_events.size();
-    run(60000);
-    CHECK(g_events.size() == events && !g_hooked.load(), "and says no more about it");
-    vhHook();
-    run(6000);
-    CHECK(g_hooked.load() && through(8, true, false, false, false),
-          "it goes on looking: when ViceHook's hook is there after all, it stands in line");
-
-    // a relay that leads nowhere
-    fresh();
-    g_pad = false;  // (a read through it would be the game's end, with or without this plugin)
-    sdlLoad(0);
-    relayTo(g_page + 0xA00, reinterpret_cast<void*>(&Other::filter));  // (a plugin that is gone)
-    jumpTo(g_sdls[0].fn, g_page + 0xA00);
-    wLoad();
-    run(10000);
-    CHECK(!g_hooked.load() && slotOf(g_page + 0xA00) == reinterpret_cast<uint64_t>(&Other::filter),
-          "a relay whose plugin is gone isn't joined");
-
-    // a relay whose address lies across two cache lines: it can't be changed in one go
-    fresh();
-    sdlLoad(0);
-    Other::load(L"C:\\game\\mods\\Other.asi");
-    uint8_t* split = g_page + 0x9B5;
-    relayTo(split, reinterpret_cast<void*>(&Other::filter));
-    Other::next = reinterpret_cast<SdlButtonFn>(&viceHookDetour);
-    jumpTo(g_sdls[0].fn, split);
-    wLoad();
-    g_order[0] = 0, g_order[2] = 9;  // (the other plugin's own script stays out of this one)
-    run(10000);
-    CHECK(!g_hooked.load() && slotOf(split) == reinterpret_cast<uint64_t>(&Other::filter),
-          "a relay whose address lies across two cache lines is left alone");
-
-    // SDL3.dll without the function
-    fresh();
-    sdlLoad(0);
-    g_testButtonFn = nullptr;
-    wLoad();
-    run(1000);
-    CHECK(logged("SDL3.dll has no SDL_GetGamepadButton") && g_events.back().find("\"hooked\":false") != std::string::npos,
-          "no SDL_GetGamepadButton: said, and the Lua mod told");
-}
-
-// Two plugins of this kind and one that hooks over everything: every order of arriving.
-static void threeWay() {
-    static const int orders[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
-    int good = 0;
-    for (const auto& o : orders) {
-        for (int gap = 0; gap < 3; gap++) {  // all at once, a second apart, five seconds apart
-            fresh();
-            sdlLoad(0);
-            vhHook();
-            for (int k = 0; k < 3; k++) {
-                if (o[k] == 0) wLoad();
-                if (o[k] == 1) twinLoad();
-                if (o[k] == 2) Other::load(L"C:\\game\\mods\\Other.asi");
-                run(gap == 0 ? 0 : gap == 1 ? 1000 : 5000);
+    // a reload: the gearbox let go and the hook taken out
+    gearboxIs(g_gb, 7, 1, 0, 1, 0, 6);
+    g_testNow += 150;
+    nativeTick(car, true, g_testNow);
+    CHECK(g_gearbox.load() == g_gb, "found again");
+    // its reads, ten times a second (they were five guarded reads each time: his "performance impact" of Dec 22)
+    {
+        const auto ticks = [&](int n) {
+            for (int i = 0; i < n; i++) {
+                state("{\"cap\":0,\"hide\":0,\"gear\":3,\"native\":1}");
+                g_testNow += 100, nativeTick(car, true, g_testNow);
             }
-            run(15000);
-            bool ok = sound("three plugins") && through(8, true, true, true, false);
-            // a new SDL3.dll, then each of them unloaded in turn
-            sdlLoad(1);
-            vhHook();
-            run(15000);
-            ok = ok && sound("three plugins, a new SDL3.dll") && through(8, true, true, true, false);
-            for (int k = 0; k < 3; k++) {
-                if (o[k] == 0) wUnload();
-                if (o[k] == 1) twinUnload();
-                if (o[k] == 2) Other::unload();
-                ok = ok && sound("three plugins, one unloaded");
-                run(15000);
-                ok = ok && sound("three plugins, one unloaded, 15 s on");
-                const Read r = readButton(4);
-                ok = ok && r.w == (g_wLoaded ? 1 : 0) && r.twin == (g_twinLoaded ? 1 : 0) &&
-                     r.other == (Other::loaded ? 1 : 0);
-            }
-            if (ok) good++;
-            else printf("     (order %d %d %d, gap %d)\n", o[0], o[1], o[2], gap);
-        }
+        };
+        ticks(40);  // (every place has asked, and asked again)
+        g_asks = 0;
+        ticks(10);
+        CHECK(g_asks <= 5 && g_gearbox.load() == g_gb, "a second of the gearbox's reads, the long way: each place asks at most once");
+        pPages = fakePages, g_quick = QUICK_YES;
+        g_testNow += 2 * kPeekMs + 16 * kPeekApart;
+        state("{\"cap\":0,\"hide\":0,\"gear\":3,\"native\":1}");
+        g_asks = 0;
+        ticks(50);
+        CHECK(g_asks == 0 && g_gearbox.load() == g_gb && has(g_json, "\"ok\":true"),
+              "five seconds with Windows' quick answer: ViceHook not asked once, the gearbox found and told as before");
+        gearboxIs(g_gb, 7, 1, 0, 9, 0, 6);
+        ticks(2);
+        CHECK(g_gearbox.load() == nullptr && has(g_json, "doesn't look like a gearbox"), "and what is read is what is there now");
+        gearboxIs(g_gb, 7, 1, 0, 1, 0, 6);
+        ticks(2);
+        pPages = nullptr;
+        CHECK(g_gearbox.load() == g_gb, "(found again)");
     }
-    CHECK(good == 18, "this plugin, its twin and a plugin that hooks over everything: all in the line once each, "
-                      "in every order of arriving and leaving");
+    const int removes = g_removes;
+    onUnload();
+    CHECK(g_gearbox.load() == nullptr && g_removes == removes + 1 && g_hookId == 0, "unload: let go, the hook out");
 }
 
-// A new place takes a new record, and there are only so many: after that the plugin stays out, and says so.
-static void records() {
-    fresh();
-    sdlLoad(0);
-    vhHook();
-    wLoad();
-    run(4000);
-    std::vector<uint64_t> left;
-    bool ok = g_hooked.load();
-    for (int i = 0; i < 255 && ok; i++) {  // (SDL3.dll loaded afresh each time: the plugin stands at the new hook)
-        left.push_back(wRecord());
-        sdlLoad(i & 1 ? 0 : 1);
-        vhHook();
-        run(6000);
-        ok = g_hooked.load() && wRecord() != left.back() && sound("moved");
-    }
-    CHECK(ok && g_recCount == 256, "255 moves: a new record each time, in line after every one");
-    bool pass = true;
-    for (uint64_t record : left) {
-        g_vhCalls = 0;
-        const uint32_t reads = g_reads[8].load();
-        pass = pass && reinterpret_cast<bool (*)(void*, int)>(record)(nullptr, 8) && g_vhCalls == 1 &&
-               g_reads[8].load() == reads;
-    }
-    CHECK(pass, "every record it left passes straight on to ViceHook's hook");
-    sdlLoad(1);
-    vhHook();
-    run(6000);
-    CHECK(!g_hooked.load() && logged("no memory for a place in the line") && sound("out of records"),
-          "no record left: it stays out, says so, and nothing breaks");
-    CHECK(g_events.back().find("\"hooked\":false") != std::string::npos, "and the Lua mod is told");
+// ---- the in-car view
+
+// The game's code round the call: go(regs, call) loads every register the call's target may read, with the camera in
+// rsi, and jumps to the call. The target (seenByGame) notes what it was given, and changes it all as a real one may.
+struct Regs {
+    uint64_t rax, rcx, rdx, r8, r9, r10, r11, rsi, rsp, back, flags;
+    alignas(16) uint8_t xmm[6][16];
+};
+extern "C" {
+Regs g_seen;       // what the game's function was called with
+uint64_t g_goRsp;  // the stack at the call
+void go(const Regs* regs, const void* call);
+void seenByGame();
+void goBack();
+}
+__asm__(R"(
+.text
+.globl go, seenByGame, goBack
+go:
+    pushq %rbx; pushq %rbp; pushq %r12; pushq %r13; pushq %r14; pushq %r15; subq $8, %rsp
+    movq %rsi, %rbx
+    movq %rdi, %rbp
+    movdqu 0x60(%rbp), %xmm0; movdqu 0x70(%rbp), %xmm1; movdqu 0x80(%rbp), %xmm2
+    movdqu 0x90(%rbp), %xmm3; movdqu 0xA0(%rbp), %xmm4; movdqu 0xB0(%rbp), %xmm5
+    movq 0x00(%rbp), %rax; movq 0x08(%rbp), %rcx; movq 0x10(%rbp), %rdx; movq 0x18(%rbp), %r8
+    movq 0x20(%rbp), %r9; movq 0x28(%rbp), %r10; movq 0x30(%rbp), %r11; movq 0x38(%rbp), %rsi
+    movq %rsp, g_goRsp(%rip)
+    stc
+    jmpq *%rbx
+goBack:
+    addq $8, %rsp; popq %r15; popq %r14; popq %r13; popq %r12; popq %rbp; popq %rbx
+    ret
+seenByGame:
+    movq %rax, 0x00+g_seen(%rip); movq %rcx, 0x08+g_seen(%rip); movq %rdx, 0x10+g_seen(%rip)
+    movq %r8, 0x18+g_seen(%rip); movq %r9, 0x20+g_seen(%rip); movq %r10, 0x28+g_seen(%rip)
+    movq %r11, 0x30+g_seen(%rip); movq %rsi, 0x38+g_seen(%rip); movq %rsp, 0x40+g_seen(%rip)
+    pushfq; popq %rax; movq %rax, 0x50+g_seen(%rip)
+    movq (%rsp), %rax; movq %rax, 0x48+g_seen(%rip)
+    movdqu %xmm0, 0x60+g_seen(%rip); movdqu %xmm1, 0x70+g_seen(%rip); movdqu %xmm2, 0x80+g_seen(%rip)
+    movdqu %xmm3, 0x90+g_seen(%rip); movdqu %xmm4, 0xA0+g_seen(%rip); movdqu %xmm5, 0xB0+g_seen(%rip)
+    xorl %ecx, %ecx; xorl %edx, %edx; pxor %xmm0, %xmm0
+    ret
+)");
+static_assert(offsetof(Regs, xmm) == 0x60 && offsetof(Regs, back) == 0x48 && offsetof(Regs, flags) == 0x50, "as the code has it");
+
+static void farJump(uint8_t* at, void* to) {  // jmp [rip+0]: no register changed
+    at[0] = 0xFF, at[1] = 0x25, memset(at + 2, 0, 4);
+    memcpy(at + 6, &to, 8);
 }
 
-// Things happening in any order: the line is never a circle and never leads into a plugin that is gone, and when
-// things have been quiet for a while everybody is in the line, and nobody moves any more. ROUGH: what ViceHook
-// doesn't do is done too (one plugin unloaded on its own, SDL3.dll loaded again where it was before, the hook taken
-// off and put on again).
-static void tell(const char* what) {
-    const Read read = readButton(4);
-    auto where = [](bool loaded, uint64_t at, bool live) {
-        static char text[4][40];
-        static int n;
-        char* t = text[n++ & 3];
-        if (!loaded) snprintf(t, 40, "unloaded");
-        else if (!live) snprintf(t, 40, "out");
-        else if (g_cur >= 0 && at == reinterpret_cast<uint64_t>(g_sdls[g_cur].vhRelay)) snprintf(t, 40, "at ViceHook");
-        else if (at == reinterpret_cast<uint64_t>(Other::relay)) snprintf(t, 40, "in other's");
-        else if (at == reinterpret_cast<uint64_t>(Other2::relay)) snprintf(t, 40, "in other2's");
-        else snprintf(t, 40, "in an old relay");
-        return t;
+static uint8_t g_cam[0x1C00];   // the game's first-person camera
+static uint8_t g_view[0x100];   // the component that holds the view
+static bool g_noView, g_viewStuck;
+static void* fakeViewState() { return g_noView ? nullptr : g_view; }
+static int32_t viewMode() { return i32(g_view, kViewMode); }
+static int32_t viewRequest() { return i32(g_view, kViewRequest); }
+static void gameView() {  // the game's own frame: a request is taken up, "no request" changes nothing
+    if (!g_viewStuck && viewRequest() >= 0) setI32(g_view, kViewMode, viewRequest());
+}
+template <class T> static void put(uintptr_t rva, T v) { memcpy(g_image + rva, &v, sizeof(v)); }
+
+// A car driven on a flat road: heading, place (kept as the game keeps it) and speed.
+struct Drive {
+    double x = 5, y = 5, z = 20, head = 0;
+    uint32_t ms = 500000;
+    // one frame: V m/s, sliding SLIDE degrees (+ = to the right of the nose), turning TURN degrees a second (+ = right)
+    void frame(double v, double slide, double turn, double dt = 1 / 60.0) {
+        head += turn * dt / 57.29577951;
+        const double way = head + slide / 57.29577951;
+        x += v * std::sin(way) * dt, y += v * std::cos(way) * dt;
+        carry += dt * 1000;
+        const auto whole = uint32_t(carry);
+        carry -= whole, ms += whole;
+        put(kGameMs, ms), put(kGameStep, float(dt));
+        place(g_vehicle + 0x40, 0, 0);
+        camera();
+    }
+    void camera() { place(g_cam + 0x20, 0.4, 1.1); }  // the game works its camera out: the seat's view
+    double carry = 0;
+
+private:
+    void place(uint8_t* out, double side, double up) const {
+        Pose p{};
+        const float s = float(std::sin(head)), c = float(std::cos(head));
+        p.right = {c, -s, 0, 0}, p.forward = {s, c, 0, 0}, p.up = {0, 0, 1, 0};
+        const double px = x + side * c, py = y - side * s;
+        const int sx = int(std::floor(px / 32)), sy = int(std::floor(py / 32));
+        p.at = {float(px - 32.0 * sx), float(py - 32.0 * sy), float(z + up), int16_t(sx), int16_t(sy)};
+        memcpy(out, &p, sizeof(p));
+    }
+};
+static Pose camPose() {
+    Pose p;
+    memcpy(&p, g_cam + 0x20, sizeof(p));
+    return p;
+}
+static Pose carPose() {
+    Pose p;
+    memcpy(&p, g_vehicle + 0x40, sizeof(p));
+    return p;
+}
+static float turned() {  // how far the view looks to the right of the car's nose, degrees
+    const Pose a = camPose(), b = carPose();
+    return 57.29578f * std::atan2(neckfx::dot(a.forward.vec(), b.right.vec()), neckfx::dot(a.forward.vec(), b.forward.vec()));
+}
+static Regs g_regs;
+static void finalize() {  // the game's frame: its camera finished through the call
+    memset(&g_seen, 0, sizeof(g_seen));
+    go(&g_regs, g_image + kFinalizeCall);
+}
+static bool passedOn() {
+    return memcmp(&g_seen, &g_regs, offsetof(Regs, rsp)) == 0 && memcmp(g_seen.xmm, g_regs.xmm, sizeof(g_regs.xmm)) == 0 &&
+           g_seen.rsp == g_goRsp - 8 && g_seen.back == reinterpret_cast<uint64_t>(g_image + kFinalizeCall + 5) &&
+           (g_seen.flags & 1);
+}
+static const char* tryNeckHook() { return g_neckWhy = nullptr, hookNeck(); }
+static void neck(const char* json) { onNeck("vwheelie:neck", json, nullptr); }
+static bool same(const Pose& a, const Pose& b) { return memcmp(&a, &b, sizeof(Pose)) == 0; }
+
+static void inCarTests() {
+    if (g_image == MAP_FAILED) return;
+    const Ent car{77, 0};
+    uint8_t* const call = g_image + kFinalizeCall;
+    memcpy(call, kFinalizeCallBytes, 5);
+    farJump(call + 5, reinterpret_cast<void*>(&goBack));
+    farJump(g_image + kFinalize, reinterpret_cast<void*>(&seenByGame));
+    absJump(g_image + kViewState, reinterpret_cast<void*>(&fakeViewState));
+    const auto pointer = [](uint8_t* at, uintptr_t rva) {
+        const auto p = reinterpret_cast<uint64_t>(g_image + rva);
+        memcpy(at, &p, 8);
     };
-    printf("%-22s this %s, twin %s, other %d/%d, other2 %d/%d, bare %d/%d | a read: this %d twin %d other %d other2 "
-           "%d bare %d ViceHook %d\n", what, where(g_wLoaded, ::g_at, ::g_live != nullptr),
-           where(g_twinLoaded, twin::g_at, twin::g_live != nullptr), Other::hooked, Other::loaded, Other2::hooked,
-           Other2::loaded, Bare::hooked, Bare::loaded, read.w, read.twin, read.other, read.other2, read.bare, read.vh);
-}
-static void anyOrder(unsigned seed, int runs, bool rough, int show = -1) {
-    std::mt19937 rng(seed);
-    auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
-    int bad = 0, notIn = 0, moving = 0;
-    g_quiet = true;
-    for (int r = 0; r < runs && bad < 5; r++) {
-        fresh();
-        g_pad = pick(4) != 0;  // (one game in four has no pad connected: nothing is read between the checks)
-        std::string story = g_pad ? "" : "(no pad) ";
-        int sdls = 0;  // how many times SDL3.dll has been loaded
-        for (int e = 0; e < 40; e++) {
-            char what[80] = "";
-            switch (pick(rough ? 16 : 15)) {
-                case 0: case 1: case 2: {
-                    const int ms = 100 * (1 + pick(40));
-                    run(static_cast<ULONGLONG>(ms));
-                    snprintf(what, sizeof(what), "%d ms. ", ms);
-                    break;
-                }
-                case 3:  // the runner loads SDL3.dll (again), and ViceHook hooks it, now or at its next look
-                    if (rough) {
-                        sdlLoad(g_cur == 0 ? 1 : 0);  // (where it was the time before last)
-                    } else {
-                        if (sdls >= 6) break;
-                        sdlLoad(2 + sdls);            // (always somewhere new)
-                    }
-                    sdls++;
-                    if (pick(4)) vhHook();
-                    snprintf(what, sizeof(what), "SDL %d%s. ", g_cur, hookOn() ? " hooked" : "");
-                    break;
-                case 4:
-                    if (g_cur >= 0 && !hookOn()) vhHook(), snprintf(what, sizeof(what), "ViceHook hooks. ");
-                    break;
-                case 5:
-                    if (!g_wLoaded) wLoad(), snprintf(what, sizeof(what), "this loads. ");
-                    break;
-                case 6:  // (rough only: ViceHook unloads its plugins all together)
-                    if (rough && g_wLoaded && !pick(3)) wUnload(), snprintf(what, sizeof(what), "this unloads. ");
-                    break;
-                case 7:
-                    if (!g_twinLoaded) twinLoad(), snprintf(what, sizeof(what), "twin loads. ");
-                    break;
-                case 8:  // (rough only)
-                    if (rough && g_twinLoaded && !pick(3)) twinUnload(), snprintf(what, sizeof(what), "twin unloads. ");
-                    break;
-                case 9:  // (one of these at a time: two of them call each other for ever, whoever else is there)
-                    if (!Other::loaded && !Other2::loaded) {
-                        const bool ok = pick(2) ? Other::load(L"C:\\game\\mods\\Other.asi")
-                                                : Other2::load(L"C:\\game\\mods\\Other.asi");
-                        if (ok) snprintf(what, sizeof(what), "%s loads. ", Other::loaded ? "other" : "other2");
-                    }
-                    break;
-                case 10:  // (rough only; and the bare one is only ever unloaded with the rest)
-                    if (rough && (Other::loaded || Other2::loaded) && !Bare::loaded && !pick(3)) {
-                        Other::unload(), Other2::unload();
-                        snprintf(what, sizeof(what), "other unloads. ");
-                    }
-                    break;
-                case 11: {
-                    int a = pick(5), b = pick(5);
-                    std::swap(g_order[a], g_order[b]);
-                    snprintf(what, sizeof(what), "order %d%d%d%d%d. ", g_order[0], g_order[1], g_order[2], g_order[3],
-                             g_order[4]);
-                    break;
-                }
-                case 12:
-                    if (!Bare::loaded) Bare::load(L"C:\\game\\mods\\Bare.asi"), snprintf(what, sizeof(what), "bare loads. ");
-                    break;
-                case 13: case 14: {  // ViceHook's plugin reload: every handler, then every module gone, then loaded anew
-                    if (pick(3)) break;
-                    int who[5] = {0, 1, 2, 3, 4};
-                    std::shuffle(who, who + 5, rng);
-                    const bool was[5] = {g_wLoaded, g_twinLoaded, Other::loaded, Other2::loaded, Bare::loaded};
-                    if (!reloadAll(who, 5, "any order, a plugin reload")) {
-                        printf("     run %d of seed %u: %s(the reload)\n", r, seed, story.c_str());
-                        bad++;
-                        e = 99;
-                        break;
-                    }
-                    for (int i : who) {
-                        if (!was[i] || !pick(4)) continue;  // (one in four isn't there any more)
-                        if (i == 0) wLoad();
-                        if (i == 1) twinLoad();
-                        if (i == 2) Other::load(L"C:\\game\\mods\\Other.asi");
-                        if (i == 3) Other2::load(L"C:\\game\\mods\\Other.asi");
-                        if (i == 4) Bare::load(L"C:\\game\\mods\\Bare.asi");
-                    }
-                    snprintf(what, sizeof(what), "reload %d%d%d%d%d. ", who[0], who[1], who[2], who[3], who[4]);
-                    break;
-                }
-                case 15:  // (rough only) ViceHook's hook off, or on again in the same place
-                    if (g_cur < 0) break;
-                    if (hookOn() && pick(2)) vhOff(), snprintf(what, sizeof(what), "ViceHook's hook off. ");
-                    else vhHook(), snprintf(what, sizeof(what), "ViceHook hooks again. ");
-                    break;
-            }
-            if (e >= 99) break;
-            story += what;
-            if (r == show) tell(what);
-            if (!sound("any order")) {
-                printf("     run %d of seed %u: %s\n", r, seed, story.c_str());
-                bad++;
-                break;
-            }
-        }
-        // quiet for half a minute: with ViceHook's hook on, every plugin that is loaded is in the line
-        if (g_cur >= 0 && !hookOn()) vhHook();
-        int recs = 0;
-        for (int i = 0; i < 30; i++) {
-            const size_t lines = g_log.size();
-            run(1000);
-            if (i == 14) recs = ::g_recCount + twin::g_recCount;
-            if (r != show) continue;
-            char what[32];
-            snprintf(what, sizeof(what), "  quiet %2d s", i + 1);
-            tell(what);
-            for (size_t l = lines; l < g_log.size(); l++) printf("      %s\n", g_log[l].c_str());
-        }
-        if (!sound("any order, settled")) {
-            printf("     run %d of seed %u, settled: %s\n", r, seed, story.c_str());
-            bad++;
-            continue;
-        }
-        if (g_cur < 0) continue;
-        const Read read = readButton(4);
-        const bool all = read.w == (g_wLoaded ? 1 : 0) && read.twin == (g_twinLoaded ? 1 : 0) &&
-                         read.other == (Other::loaded ? 1 : 0) && read.other2 == (Other2::loaded ? 1 : 0) &&
-                         (!Bare::hooked || read.bare == 1);
-        if (!all) {
-            if (notIn < 5)
-                printf("     not all in the line (this %d/%d, twin %d/%d, other %d/%d, other2 %d/%d, bare %d/%d), run "
-                       "%d of seed %u: %s\n", read.w, g_wLoaded, read.twin, g_twinLoaded, read.other, Other::loaded,
-                       read.other2, Other2::loaded, read.bare, Bare::hooked, r, seed, story.c_str());
-            notIn++;
-        }
-        if (::g_recCount + twin::g_recCount != recs) {
-            if (moving < 5) printf("     still moving after 15 quiet seconds, run %d of seed %u: %s\n", r, seed, story.c_str());
-            moving++;
-        }
+    pointer(g_cam, kFirstPersonVtable), pointer(g_cam + kLookHelper, kLookVtable), pointer(g_view, kViewStateVtable);
+    setI32(g_view, kViewMode, kThird), setI32(g_view, kViewRequest, kNoRequest);
+    for (size_t i = 0; i < sizeof(g_regs); i++) reinterpret_cast<uint8_t*>(&g_regs)[i] = uint8_t(i * 37 + 11);
+    g_regs.rsi = reinterpret_cast<uint64_t>(g_cam);
+    pMemWrite = fakeMemWrite;
+    uint8_t clean[16], now[16];
+    memcpy(clean, call - 1, 16);
+    const auto untouched = [&] { return memcpy(now, call - 1, 16), memcmp(clean, now, 16) == 0; };
+    Drive d;
+    d.frame(0, 0, 0);
+    finalize();
+    CHECK(passedOn(), "(the stand-in call works on its own)");
+
+    // nothing happens until the mod asks
+    const auto tick = [&](bool driving = true) { g_testNow += 16, neckTick(car, driving, g_testNow), gameView(); };
+    g_writes = g_viewSaid = 0;
+    for (int i = 0; i < 40; i++) tick();
+    CHECK(untouched() && !g_writes && !g_viewSaid && !g_neckIn, "not asked for: the game's code and view untouched, nothing said");
+
+    // what keeps the hook out
+    g_stamp = 123, g_buildName = "Xbox Series 1.0.3.0";
+    neck("{\"in\":1,\"look\":1}");
+    g_neckWhy = nullptr;
+    tick();
+    CHECK(untouched() && !g_writes && has(g_viewJson, "\"ok\":false") && has(g_viewJson, "isn't 1.0.2.1"),
+          "another game build: nothing changed, and the mod is told why");
+    CHECK(!strchr(g_viewJson, '\\') && strlen(g_viewJson) < 159, "the reason fits, as plain text inside the JSON");
+    g_stamp = 1794606036u, g_buildName = "";
+    const int32_t theirs = 0x1234;
+    memcpy(call + 1, &theirs, 4);
+    CHECK(has(tryNeckHook(), "another mod") && memcmp(call + 1, &theirs, 4) == 0, "another mod has the call: left to it");
+    call[0] = 0x90;
+    CHECK(has(tryNeckHook(), "isn't where"), "other code there: not hooked");
+    memcpy(call, kFinalizeCallBytes, 5);
+    g_image[kViewState] = 0xCC;
+    CHECK(has(tryNeckHook(), "a function") && untouched(), "no function where one is called: not hooked");
+    absJump(g_image + kViewState, reinterpret_cast<void*>(&fakeViewState));
+    pMemWrite = nullptr;
+    CHECK(has(tryNeckHook(), "too old") && untouched(), "a ViceHook without memWrite: not hooked");
+    pMemWrite = fakeMemWrite;
+    CHECK(hookNeck() != nullptr, "asked once a load: the answer stays");
+
+    // asked for: hooked, first person asked for, and the mod is told when it's there
+    g_neckWhy = nullptr, g_viewJson[0] = 0, g_testNow += 200;
+    neck("{\"in\":1,\"look\":1}");
+    tick();
+    CHECK(g_neckIn && call[0] == 0xE8 && !untouched(), "hooked: still a call");
+    memcpy(now, call - 1, 16);
+    CHECK(memcmp(now, clean, 2) == 0 && memcmp(now + 6, clean + 6, 10) == 0, "only the 4 bytes of where it goes changed");
+    CHECK(viewRequest() == kFirstPerson && has(g_viewJson, "\"ok\":true,\"first\":false"), "first person asked for");
+    tick();
+    CHECK(viewMode() == kFirstPerson && has(g_viewJson, "\"first\":true"), "and the mod is told once it's there");
+    CHECK(g_neckCar.load() == g_vehicle, "the player's car is known");
+    g_writes = g_viewSaid = 0;
+    for (int i = 0; i < 60; i++) neck("{\"in\":1,\"look\":1}"), tick();
+    CHECK(g_writes == 0 && g_viewSaid >= 4 && g_viewSaid <= 5, "a second on: nothing written again, told five times");
+
+    // the call through the thunk
+    finalize();
+    CHECK(passedOn(), "every register, the flags and the stack reach the game's function as they were");
+    const auto run = [&](double secs, double v, double slide, double turn, double dt = 1 / 60.0) {
+        for (double t = 0; t < secs; t += dt) d.frame(v, slide, turn, dt), finalize();
+    };
+    run(1, 0, 0, 0);
+    Pose before = camPose();
+    d.camera();
+    CHECK(same(before, camPose()), "standing still: the camera isn't written to at all");
+    run(3, 18, 0, 0);
+    CHECK(std::fabs(turned()) < 0.05f, "straight on: the view is straight on");
+    run(3, 14, -40, 40);
+    CHECK(turned() < -12 && turned() > -25, "sliding left: the head turns left, into the slide");
+    CHECK(passedOn(), "registers as they were with the lean put on too");
+    CHECK(sound(camPose()) && std::fabs(neckfx::dot(camPose().up.vec(), camPose().forward.vec())) < 1e-4f,
+          "the view's axes stay square");
+    Pose p = camPose();
+    const float left = turned();
+    d.camera();
+    const Pose seat = camPose();
+    const float moveX = p.at.x - seat.at.x + 32 * (p.at.sx - seat.at.sx), moveY = p.at.y - seat.at.y + 32 * (p.at.sy - seat.at.sy);
+    CHECK(std::hypot(moveX, moveY) > 0.0005f && std::hypot(moveX, moveY) < 0.03f, "the head moves by millimetres");
+    finalize();
+    CHECK(same(p, camPose()), "the same frame finished twice (or the game paused): the same view");
+    run(3, 14, 40, -40);
+    CHECK(turned() > 12 && std::fabs(turned() + left) < 2.5f, "sliding right: the head swings over to the right, as far");
+
+    // the player looks round, aims, or has the phone: the view is the game's
+    put(kGameMs, d.ms);
+    g_cam[kLookedAt + 4] = 1;
+    run(0.5, 14, 40, -40);
+    CHECK(std::fabs(turned()) < 0.4f, "the player looks round: the head's look is taken off");
+    g_cam[kLookedAt + 4] = 0;
+    memcpy(g_cam + kLookedAt, &d.ms, 4);
+    run(1.4, 14, 40, -40);
+    CHECK(std::fabs(turned()) < 0.4f, "and stays off a moment after");
+    run(1.5, 14, 40, -40);
+    CHECK(turned() > 12, "then it comes back");
+    neck("{\"in\":1,\"look\":0}");
+    run(0.5, 14, 40, -40);
+    CHECK(std::fabs(turned()) < 0.4f, "aiming or on the phone (the mod says so): no look");
+    neck("{\"in\":1,\"look\":1}");
+    run(1.5, 14, 40, -40);
+    CHECK(turned() > 12, "and back");
+
+    // the menu's options
+    neck("{\"in\":1,\"look\":1,\"slide\":0.8,\"track\":0.7,\"steer\":0,\"far\":20}");
+    run(4, 14, 40, -40);
+    const float wide = turned();
+    neck("{\"in\":1,\"look\":1,\"slide\":0.3,\"track\":0.7,\"steer\":0,\"far\":20}");
+    run(4, 14, 40, -40);
+    CHECK(wide > turned() + 8 && turned() > 5, "slide following amount: more looks further into the slide");
+    neck("{\"in\":1,\"look\":1,\"slide\":0,\"track\":0,\"steer\":0,\"far\":20}");
+    run(4, 14, 40, -40);
+    CHECK(std::fabs(turned()) < 0.4f, "all of it off: no look at all, only the body's lean");
+    const auto bend = [&](const char* json) { return neck(json), run(5, 18, 0, 25), turned(); };
+    const float shortLook = bend("{\"in\":1,\"look\":1,\"slide\":0.5,\"track\":0.7,\"steer\":0,\"far\":10}");
+    const float longLook = bend("{\"in\":1,\"look\":1,\"slide\":0.5,\"track\":0.7,\"steer\":0,\"far\":40}");
+    CHECK(shortLook > 2 && longLook > shortLook * 2, "track following: into the bend, further with a longer distance");
+    const float steered = bend("{\"in\":1,\"look\":1,\"slide\":0.5,\"track\":0,\"steer\":1.4,\"far\":20}");
+    const float half = bend("{\"in\":1,\"look\":1,\"slide\":0.5,\"track\":0,\"steer\":0.7,\"far\":20}");
+    CHECK(half > 0.5f && std::fabs(steered - 2 * half) < 0.5f, "steering following, for when track following is off");
+    neck("{\"in\":1,\"look\":1,\"slide\":99,\"track\":-4,\"steer\":1e9,\"far\":0}");
+    CHECK(g_neckSlide.load() == 1.f && g_neckTrack.load() == 0.f && g_neckSteer.load() == 2.f && g_neckFar.load() == 10.f,
+          "options out of range are brought into it");
+    neck("{\"in\":1,\"look\":1}");
+    CHECK(g_neckSlide.load() == 0.5f && g_neckTrack.load() == 0.7f && g_neckSteer.load() == 0.f && g_neckFar.load() == 20.f,
+          "none given: NeckFX's own defaults");
+    run(4, 14, 40, -40);
+
+    // how fast the look follows, and from how small a slide (his word, Dec 23: "the camera is not going as fast as
+    // the actual drift is happening ... going from left to right on a big drift")
+    {
+        const auto swing = [&](const char* json) {  // settled in a slide to the right, then 0.3 s into one to the left
+            neck(json), run(4, 14, 40, -40);
+            const float from = turned();
+            return run(0.3, 14, -40, 40), from - turned();
+        };
+        const float slow = swing("{\"in\":1,\"look\":1}");
+        const float same1 = swing("{\"in\":1,\"look\":1,\"sspeed\":1,\"from\":1,\"tspeed\":1,\"stspeed\":1}");
+        const float quick = swing("{\"in\":1,\"look\":1,\"sspeed\":4}");
+        CHECK(std::fabs(slow - same1) < 0.01f, "the speeds at 1: NeckFX's own, to the hundredth of a degree");
+        CHECK(slow > 2 && quick > slow * 1.8f, "slide speed 4: the look is across much sooner");
+        const auto small = [&](const char* json) { return neck(json), run(4, 14, 9, -9), std::fabs(turned()); };
+        const float never = small("{\"in\":1,\"look\":1,\"from\":2}"), own = small("{\"in\":1,\"look\":1}");
+        const float early = small("{\"in\":1,\"look\":1,\"from\":0}");
+        CHECK(early > own + 0.3f && own >= never, "slide starts at: lower looks into a smaller slide");
+        neck("{\"in\":1,\"look\":1,\"sspeed\":99,\"from\":-3,\"tspeed\":0,\"stspeed\":1e9,\"view\":7}");
+        CHECK(g_optSlidePace.load() == 8.f && g_optSlideFrom.load() == 0.f && g_optRoadPace.load() == 0.1f &&
+              g_optSteerPace.load() == 8.f && g_optView.load() == 2, "out of range: brought into it");
+        neck("{\"in\":1,\"look\":1}");
+        CHECK(g_optSlidePace.load() == 1.f && g_optSlideFrom.load() == 1.f && g_optView.load() == 0, "none given: as before");
     }
-    g_quiet = false;
-    char what[200];
-    snprintf(what, sizeof(what), "%d random runs (seed %u%s): no read ever goes in a circle or into a plugin that is "
-             "gone", runs, seed, rough ? ", rough" : "");
-    CHECK(bad == 0, what);
-    snprintf(what, sizeof(what), "and after half a quiet minute every loaded plugin is in the line (%d runs weren't)",
-             notIn);
-    CHECK(notIn == 0, what);
-    snprintf(what, sizeof(what), "and nobody moves any more (%d runs did)", moving);
-    CHECK(moving == 0, what);
+
+    // the hood and bumper views: the game's own first-person camera, moved onto the car's middle line
+    {
+        const auto place = [&](const char* json) {  // where the view is from the bare camera, in the car's axes
+            neck(json), run(2, 14, 40, -40);
+            const Pose with = camPose();
+            const float look = turned();
+            d.camera();
+            const Pose bare = camPose();
+            Pose car;
+            memcpy(&car, g_vehicle + 0x40, sizeof(car));
+            const neckfx::Vec by = {with.at.x - bare.at.x + 32.f * (with.at.sx - bare.at.sx),
+                                    with.at.y - bare.at.y + 32.f * (with.at.sy - bare.at.sy), with.at.z - bare.at.z};
+            const neckfx::Vec eyes = {bare.at.x - car.at.x + 32.f * (bare.at.sx - car.at.sx),
+                                      bare.at.y - car.at.y + 32.f * (bare.at.sy - car.at.sy), bare.at.z - car.at.z};
+            struct At { float right, ahead, up, side, look; };
+            return At{neckfx::dot(by, car.right.vec()), neckfx::dot(by, car.forward.vec()), neckfx::dot(by, car.up.vec()),
+                      neckfx::dot(eyes, car.right.vec()), look};
+        };
+        const auto hood = place("{\"in\":1,\"look\":1,\"view\":1}");
+        CHECK(std::fabs(hood.ahead - kHoodAhead) < 0.005f && std::fabs(hood.up + kHoodDown) < 0.005f,
+              "the hood view: ahead of the driver's eyes and a little below, to the millimetres");
+        CHECK(std::fabs(hood.right + hood.side) < 0.005f, "on the car's middle line, whichever side the wheel is on");
+        CHECK(hood.look > 12, "and it still looks into the slide");
+        const auto bumper = place("{\"in\":1,\"look\":1,\"view\":2}");
+        CHECK(std::fabs(bumper.ahead - kBumperAhead) < 0.005f && std::fabs(bumper.up + kBumperDown) < 0.005f,
+              "the bumper view: further ahead and lower");
+        const auto raised = place("{\"in\":1,\"look\":1,\"view\":2,\"up\":0.2,\"fwd\":-0.5}");
+        CHECK(std::fabs(raised.ahead - kBumperAhead + 0.5f) < 0.02f && std::fabs(raised.up + kBumperDown - 0.2f) < 0.02f,
+              "the menu's height and forward move it from there");
+        const auto seat = place("{\"in\":1,\"look\":1}");
+        CHECK(std::hypot(seat.right, seat.ahead) < 0.03f, "the driver's seat again: the head's few millimetres");
+        run(4, 14, 40, -40);
+        CHECK(sound(camPose()), "the view's axes sound through it all");
+    }
+
+    // no jolts: put somewhere else, a break, a hitch, the square's edge
+    float most = 0, was = turned();
+    d.x += 3000, d.y -= 1700;
+    for (int i = 0; i < 60; i++) {
+        d.frame(14, 40, -40), finalize();
+        most = std::max(most, std::fabs(turned() - was)), was = turned();
+    }
+    CHECK(most < 2.5f && sound(camPose()), "the car put 3 km away: no jolt in the view");
+    d.ms += 5000;
+    run(1 / 60.0, 14, 40, -40);
+    CHECK(std::fabs(turned()) < 0.01f, "after a break (a shop, a loading screen) the head starts afresh");
+    run(3, 14, 40, -40);
+    CHECK(turned() > 12, "and follows again");
+    most = 0, was = turned();
+    for (int i = 0; i < 40; i++) {
+        d.frame(14, 40, -40, i == 20 ? 0.12 : 1 / 60.0), finalize();
+        most = std::max(most, std::fabs(turned() - was)), was = turned();
+    }
+    CHECK(most < 1.f, "a hitch of 0.12 s: no jolt");
+    int edges = 0;
+    float worst = 0;
+    for (int i = 0; i < 1200; i++) {
+        d.frame(14, 40, -40), finalize();
+        const Pose with = camPose();
+        d.camera();
+        const Pose bare = camPose();
+        edges += with.at.sx != bare.at.sx || with.at.sy != bare.at.sy;
+        worst = std::max(worst, std::hypot(with.at.x - bare.at.x + 32.f * (with.at.sx - bare.at.sx),
+                                           with.at.y - bare.at.y + 32.f * (with.at.sy - bare.at.sy)));
+    }
+    CHECK(worst < 0.03f, "the head never moves more than its few millimetres, over the edges of the game's squares too");
+    const Packed over = moved({31.995f, 0.004f, 1, 4, -2}, {0.01f, -0.01f, 0.5f});
+    CHECK(over.sx == 5 && std::fabs(over.x - 0.005f) < 1e-4f && over.sy == -3 && std::fabs(over.y - 31.994f) < 1e-4f && over.z == 1.5f,
+          "a move over a square's edge goes into the next square");
+
+    // not the camera, not a car: left alone
+    d.frame(14, 40, -40);
+    pointer(g_cam, kLookVtable);
+    before = camPose();
+    finalize();
+    CHECK(same(before, camPose()) && passedOn(), "another kind of camera: untouched");
+    pointer(g_cam, kFirstPersonVtable);
+    d.frame(14, 40, -40);
+    const float nan = NAN;
+    memcpy(g_vehicle + 0x44, &nan, 4);
+    before = camPose();
+    finalize();
+    CHECK(same(before, camPose()) && passedOn(), "a car that isn't one: untouched");
+    run(1, 14, 0, 0);
+
+    // left again: out of the car, switched off, the mod gone
+    tick(false);
+    CHECK(g_neckCar.load() == nullptr && viewRequest() == kThird, "out of the car: third person asked for");
+    d.frame(14, 40, -40);
+    before = camPose();
+    finalize();
+    CHECK(same(before, camPose()) && passedOn(), "and the camera is the game's own from the next frame");
+    tick(false);
+    CHECK(viewMode() == kThird && viewRequest() == kNoRequest && !g_viewOurs, "then the view's own no request is back");
+    CHECK(has(g_logged, "given back"), "with a line in the log");
+    g_writes = 0;
+    setI32(g_view, kViewRequest, kFirstPerson);  // some other mod's
+    tick(false);
+    CHECK(g_writes == 0 && viewRequest() == kFirstPerson, "someone else's request is left alone after that");
+    setI32(g_view, kViewRequest, kNoRequest), setI32(g_view, kViewMode, kThird);
+    neck("{\"in\":1,\"look\":1}");
+    tick(), tick();
+    CHECK(viewMode() == kFirstPerson, "in again");
+    g_testNow += 1001;
+    tick(), tick(), tick();
+    CHECK(viewMode() == kThird && viewRequest() == kNoRequest, "the mod silent for a second: given back");
+    neck("{\"in\":1,\"look\":1}");
+    tick(), tick();
+    neck("{\"in\":0,\"look\":0}");
+    tick(), tick();
+    CHECK(viewMode() == kThird && viewRequest() == kNoRequest, "switched off: given back at once");
+    CHECK(has(g_viewJson, "\"first\":false,\"back\":true"), "and the mod is told the game is in third person again");
+    g_viewStuck = true;
+    setI32(g_view, kViewMode, kFirstPerson);
+    neck("{\"in\":1,\"look\":1}");
+    tick();
+    neck("{\"in\":0,\"look\":0}");
+    for (int i = 0; i < 200; i++) tick();
+    CHECK(viewRequest() == kNoRequest && !g_viewOurs, "a view that won't go back isn't held on to for ever");
+    CHECK(has(g_viewJson, "\"first\":true,\"back\":true") && has(g_logged, "stayed in first person"),
+          "and that is said, to the mod and in the log");
+    g_viewStuck = false;
+    setI32(g_view, kViewMode, kThird);
+    g_noView = true;
+    neck("{\"in\":1,\"look\":1}");
+    g_testNow += 300;
+    tick();
+    CHECK(has(g_viewJson, "\"ok\":false") && has(g_viewJson, "can't be found"), "no view to ask (loading): the mod is told");
+    g_noView = false;
+    g_testNow += 300;
+    neck("{\"in\":1,\"look\":1}");
+    tick(), tick();
+    CHECK(has(g_viewJson, "\"first\":true"), "and it works once it's there");
+
+    // something else that switches the view: no fight with it
+    {
+        const auto count = [&](const char* what) {
+            int n = 0;
+            for (const char* p = g_logged; (p = strstr(p, what)); p++) n++;
+            return n;
+        };
+        const int said = count("the game is in first person");
+        for (int i = 0; i < 3; i++) setI32(g_view, kViewMode, kThird), tick(), tick();
+        CHECK(viewMode() == kFirstPerson && g_neckCar.load() == g_vehicle, "thrown out of first person three times: asked for again");
+        CHECK(count("the game is in first person") == said, "without a line in the log each time");
+        setI32(g_view, kViewMode, kThird), tick(), tick();
+        CHECK(has(g_logged, "stands back") && g_neckCar.load() == nullptr, "the fourth time in three seconds: the in-car view stands back");
+        g_viewJson[0] = 0;
+        for (int i = 0; i < 40; i++) g_testNow += 200, neck("{\"in\":1,\"look\":1}"), tick();
+        CHECK(viewMode() == kThird && viewRequest() == kNoRequest && !g_viewOurs, "the view is the game's own, in third person");
+        CHECK(has(g_viewJson, "\"ok\":false") && has(g_viewJson, "something else keeps switching the view"), "the mod is told why");
+        neck("{\"in\":0,\"look\":0}");
+        tick(), tick();
+        neck("{\"in\":1,\"look\":1}");
+        tick(), tick(), tick();
+        CHECK(viewMode() == kFirstPerson && has(g_viewJson, "\"first\":true"), "asked for anew: it works again");
+    }
+
+    // the view straight ahead when the in-car view starts, though the game's own view comes up looking elsewhere
+    {
+        g_neckCar.store(nullptr);
+        finalize();  // (out of the car: the next start is a new one)
+        g_neckCar.store(g_vehicle);
+        const auto gameLooks = [&](double degrees) {  // the game's own view, DEGREES to the right of the nose
+            Drive v = d;
+            v.head += degrees / 57.29577951;
+            v.camera();
+        };
+        neck("{\"in\":1,\"look\":1}");
+        d.frame(0, 0, 0), gameLooks(70), finalize();
+        CHECK(std::fabs(turned()) < 0.1f, "the in-car view starts straight ahead with the game's view 70 degrees off");
+        CHECK(sound(camPose()), "its axes still square");
+        for (int i = 0; i < 30; i++) d.frame(0, 0, 0), gameLooks(70 - i * 2), finalize();
+        CHECK(std::fabs(turned()) < 0.1f, "and stays there while the game's own view comes round");
+        for (int i = 0; i < 40; i++) d.frame(0, 0, 0), gameLooks(1), finalize();
+        CHECK(std::fabs(turned() - 1) < 0.1f, "the game's view within 2 degrees of the nose: it is the game's again");
+        d.frame(0, 0, 0), gameLooks(50), finalize();
+        CHECK(std::fabs(turned() - 50) < 0.1f, "and a look away later is left alone");
+        d.frame(0, 0, 0);
+        Pose still = camPose();
+        finalize();
+        CHECK(same(still, camPose()), "nothing written with nothing to turn");
+    }
+
+    // The in-car view's reads (his word, Dec 23, 3:08 AM: "it also has to be done for the neck effects once it's
+    // figured out and fixed for Chase Cam"): seven guarded reads on every frame before.
+    {
+        g_cam[kLookedAt + 4] = 0;
+        const auto both = [&](int frames) {  // the script's tick and the camera's frame, as the game runs them
+            for (int i = 0; i < frames; i++) neck("{\"in\":1,\"look\":1}"), tick(), d.frame(14, 30, -30), finalize();
+        };
+        both(260);  // (every place has asked, and asked again)
+        CHECK(g_neckCar.load() == g_vehicle && viewMode() == kFirstPerson && std::fabs(turned()) > 3, "(the in-car view is on, the head turned)");
+        g_asks = 0;
+        both(60);
+        CHECK(g_asks <= 9, "a second of the in-car view, the long way: each place asks at most once");
+        // the script thread held (the pause menu): nobody says the car is still there
+        g_asks = 0;
+        g_testNow += kVouchMs + 1;
+        int asked = 0;
+        for (int i = 0; i < 8; i++) {
+            const int before = g_asks;
+            d.frame(14, 30, -30), finalize();
+            asked += g_asks > before;
+        }
+        CHECK(asked == 8, "the script thread silent: the car is asked about on every frame of the camera, as before");
+        both(3);
+        // Windows' quick answer
+        pPages = fakePages, g_quick = QUICK_YES;
+        both(130);  // (the long way's answers run out)
+        g_asks = 0, g_quickCalls = 0;
+        const float was = turned();
+        both(600);
+        CHECK(g_asks == 0 && g_quickCalls >= 600 * 5, "ten seconds of the in-car view with it: ViceHook not asked once");
+        CHECK(viewMode() == kFirstPerson && std::fabs(turned() - was) < 1.f && std::fabs(turned()) > 3, "and the head as it was");
+        pPages = nullptr;
+    }
+    // a reload: everything as the game had it
+    onUnload();
+    gameView();
+    CHECK(untouched() && !g_neckIn && viewMode() == kThird && g_neckCar.load() == nullptr, "unload: the call as the game has it, third person");
+    finalize();
+    CHECK(passedOn(), "and it goes straight to the game's function");
+    CHECK(tryNeckHook() == nullptr, "hooked again after a reload");
+    const int32_t later = 0x4321;
+    memcpy(call + 1, &later, 4);  // another mod took it after us
+    unhookNeck();
+    CHECK(memcmp(call + 1, &later, 4) == 0, "someone else's call is left as it is");
+    (void)edges;
+}
+
+// ---- the one camera: the game's third-person camera placed on every frame drawn
+
+static uint8_t g_fcam[0x100];      // the game's follow camera (the pose at +0x20)
+static uint8_t g_director[0x300];  // the gameplay director: the camera that shows at +0x238
+static uint8_t g_frame[0x80];      // what the lens is stored in (+0x50)
+static const double kRad = 57.29577951;
+
+// The game's own place for its follow camera: BACK metres behind the nose turned ROUND degrees, UP metres up, level.
+static void gameFollow(const Drive& d, double back = 6.5, double up = 1.9, double round = 0) {
+    Pose p{};
+    const double h = d.head + round / kRad;
+    const float s = float(std::sin(h)), c = float(std::cos(h));
+    p.right = {c, -s, 0, 0.25f}, p.forward = {s, c, 0, 0.5f}, p.up = {0, 0, 1, 0.75f};
+    const double px = d.x - back * s, py = d.y - back * c;
+    const int sx = int(std::floor(px / 32)), sy = int(std::floor(py / 32));
+    p.at = {float(px - 32.0 * sx), float(py - 32.0 * sy), float(d.z + up), int16_t(sx), int16_t(sy)};
+    memcpy(g_fcam + 0x20, &p, sizeof(p));
+}
+static Pose followPose() {
+    Pose p;
+    memcpy(&p, g_fcam + 0x20, sizeof(p));
+    return p;
+}
+static neckfx::Vec fromCar() { return between(carPose().at, followPose().at); }  // the camera from the car, metres
+static void chase(const char* json) { onChase("vwheelie:chase", json, nullptr); }
+// the mod's word: the view's yaw in the mod's own measure (the world's x axis is 0, counter-clockwise), radians
+static void chaseYaw(double yaw, double rate = 0, const char* more = "") {
+    char json[256];
+    snprintf(json, sizeof(json), "{\"on\":1,\"yaw\":%.9g,\"rate\":%.9g,\"dist\":5.5,\"height\":1.6,\"aim\":0.7,\"gx\":0,\"gy\":0,"
+             "\"fov\":62%s}", yaw, rate, more);
+    chase(json);
+}
+static double noseYaw(const Drive& d) { return 1.5707963267948966 - d.head; }  // the nose, in the mod's measure
+static void finalizeAt(uintptr_t site) {
+    memset(&g_seen, 0, sizeof(g_seen));
+    go(&g_regs, g_image + site);
+}
+static bool passedOnAt(uintptr_t site) {
+    return memcmp(&g_seen, &g_regs, offsetof(Regs, rsp)) == 0 && memcmp(g_seen.xmm, g_regs.xmm, sizeof(g_regs.xmm)) == 0 &&
+           g_seen.rsp == g_goRsp - 8 && g_seen.back == reinterpret_cast<uint64_t>(g_image + site + 5) && (g_seen.flags & 1);
+}
+static float lensOf(float fov) {  // the game stores a field of view: what ends up in the frame
+    Regs r = g_regs;
+    r.rcx = reinterpret_cast<uint64_t>(g_frame);
+    memcpy(r.xmm[0], &fov, 4);
+    memset(g_frame, 0, sizeof(g_frame));
+    go(&r, g_image + kLensStore);
+    float got;
+    memcpy(&got, g_frame + 0x50, 4);
+    return got;
+}
+
+static void chaseTests() {
+    if (g_image == MAP_FAILED) return;
+    const Ent car{77, 0};
+    // five bytes changed while the game may run them: every place in an 8-byte cell
+    {
+        alignas(8) uint8_t code[24];
+        const uint8_t have[5] = {0xE8, 1, 2, 3, 4}, want[5] = {0xE9, 9, 8, 7, 6}, other[5] = {0xE8, 1, 2, 3, 5};
+        bool good = true;
+        for (size_t off = 0; off < 7; off++) {
+            for (size_t i = 0; i < sizeof(code); i++) code[i] = uint8_t(0xA0 + i);
+            uint8_t clean[24];
+            memcpy(code + off, have, 5), memcpy(clean, code, 24);
+            good = good && !swapFive(code + off, other, want) && memcmp(code, clean, 24) == 0;
+            good = good && swapFive(code + off, have, want) && memcmp(code + off, want, 5) == 0;
+            memcpy(code + off, have, 5);
+            good = good && memcmp(code, clean, 24) == 0;  // (nothing round the five bytes was touched)
+        }
+        CHECK(good, "five bytes are changed at any place in a cell, only where they are as expected, nothing round them");
+        memcpy(code + 7, have, 5);
+        CHECK(!swapFive(code + 7, have, want) && memcmp(code + 7, have, 5) == 0, "(the one place it can't: left as it is)");
+    }
+    uint8_t* const a = g_image + kFollowCallA;
+    uint8_t* const b = g_image + kFollowCallB;
+    uint8_t* const lens = g_image + kLensStore;
+    memcpy(a, kFollowBytesA, 5), memcpy(b, kFollowBytesB, 5), memcpy(lens, kLensBytes, 5);
+    farJump(a + 5, reinterpret_cast<void*>(&goBack)), farJump(b + 5, reinterpret_cast<void*>(&goBack));
+    farJump(lens + 5, reinterpret_cast<void*>(&goBack));
+    farJump(g_image + kFinalize, reinterpret_cast<void*>(&seenByGame));
+    absJump(g_image + kViewState, reinterpret_cast<void*>(&fakeViewState));
+    CHECK(i32(a, 1) + int64_t(kFollowCallA) + 5 == int64_t(kFinalize) && i32(b, 1) + int64_t(kFollowCallB) + 5 == int64_t(kFinalize),
+          "(both calls go to the function that finishes a camera, as the game has them)");
+    put(kDirector, reinterpret_cast<uint64_t>(g_director));
+    const auto shows = [](uint8_t* cam) {
+        const auto p = reinterpret_cast<uint64_t>(cam);
+        memcpy(g_director + kDirectorActive, &p, 8);
+    };
+    shows(g_fcam);
+    setI32(g_view, kViewMode, kThird), setI32(g_view, kViewRequest, kNoRequest);
+    g_regs.rsi = reinterpret_cast<uint64_t>(g_fcam);
+    uint8_t cleanA[16], cleanB[16], cleanL[16], now[16];
+    memcpy(cleanA, a - 3, 16), memcpy(cleanB, b - 3, 16), memcpy(cleanL, lens - 3, 16);
+    const auto untouched = [&] {
+        return memcmp(cleanA, a - 3, 16) == 0 && memcmp(cleanB, b - 3, 16) == 0 && memcmp(cleanL, lens - 3, 16) == 0;
+    };
+    Drive d;
+    d.x = 100, d.y = 200;
+    const auto tick = [&](bool driving = true) { g_testNow += 16, chaseTick(car, driving, g_testNow); };
+    // one frame of the game: the car moves, the game works out its own follow camera, the mod may speak, and the
+    // camera is finished through the first call
+    const auto frame = [&](double v = 0, double slide = 0, double turn = 0) {
+        d.frame(v, slide, turn);
+        gameFollow(d);
+        tick();
+        finalizeAt(kFollowCallA);
+    };
+    g_chasedSaid = 0;
+    for (int i = 0; i < 40; i++) frame(10);
+    Pose game = followPose();
+    gameFollow(d);
+    CHECK(untouched() && !g_chaseIn && !g_chasedSaid && same(game, followPose()),
+          "not asked for: the game's code and camera untouched, nothing said");
+    sayHello();
+    CHECK(has(g_helloJson, "\"chase\":true"), "the plugin's hello says it has the one camera");
+
+    // what keeps the hooks out
+    g_stamp = 123, g_buildName = "Xbox Series 1.0.3.0";
+    chaseYaw(noseYaw(d));
+    tick();
+    CHECK(untouched() && has(g_chasedJson, "\"ok\":false") && has(g_chasedJson, "isn't 1.0.2.1"),
+          "another game build: nothing changed, and the mod is told why");
+    CHECK(!strchr(g_chasedJson, '\\') && strlen(g_chasedJson) < 199, "the reason fits, as plain text inside the JSON");
+    g_stamp = 1794606036u, g_buildName = "";
+    const auto fresh = [] { return g_chaseWhy = nullptr, hookChase(); };
+    b[1] = 0x77;
+    CHECK(has(fresh(), "another mod") && b[1] == 0x77 && memcmp(cleanA, a - 3, 16) == 0 && !g_chaseIn,
+          "another mod has one of the calls: both left alone");
+    memcpy(b, kFollowBytesB, 5);
+    a[0] = 0x90;
+    CHECK(has(fresh(), "isn't where") && !g_chaseIn, "other code there: not hooked");
+    memcpy(a, kFollowBytesA, 5);
+    CHECK(hookChase() != nullptr && untouched(), "asked once a load: the answer stays");
+
+    // asked for: both calls go through the thunk, and the lens's store too
+    g_chaseWhy = nullptr, g_chasedJson[0] = 0, g_testNow += 600;
+    chaseYaw(noseYaw(d));
+    tick();
+    CHECK(g_chaseIn && g_lensIn && a[0] == 0xE8 && b[0] == 0xE8 && lens[0] == 0xE9, "hooked: still two calls, and a jump at the lens");
+    memcpy(now, a - 3, 16);
+    CHECK(memcmp(now, cleanA, 4) == 0 && memcmp(now + 8, cleanA + 8, 8) == 0 && memcmp(now + 4, cleanA + 4, 4) != 0,
+          "only the 4 bytes of where the first call goes changed");
+    memcpy(now, b - 3, 16);
+    CHECK(memcmp(now, cleanB, 4) == 0 && memcmp(now + 8, cleanB + 8, 8) == 0, "and of the second");
+    memcpy(now, lens - 3, 16);
+    CHECK(memcmp(now, cleanL, 3) == 0 && memcmp(now + 8, cleanL + 8, 8) == 0, "and the lens's five bytes");
+    CHECK(g_chaseCar.load() == g_vehicle && has(g_chasedJson, "\"ok\":true"), "the player's car is known, the mod is told");
+    d.frame(0, 0, 0), gameFollow(d);
+    finalizeAt(kFollowCallA);
+    CHECK(passedOnAt(kFollowCallA), "the first call: every register, the flags and the stack reach the game's function");
+    finalizeAt(kFollowCallB);
+    CHECK(passedOnAt(kFollowCallB), "the second call too");
+
+    // eased in from the game's own camera, then exactly where the mod's rule has it
+    const auto ours = [&](double yaw, double dist = 5.5, double height = 1.6) {
+        const neckfx::Vec c = fromCar();
+        return std::fabs(c.x + dist * std::cos(yaw)) < 2e-3 && std::fabs(c.y + dist * std::sin(yaw)) < 2e-3 &&
+               std::fabs(c.z - height) < 2e-3;
+    };
+    const auto looksAtCar = [&](double aim = 0.7) {  // down its forward axis: the car's middle, AIM up
+        const Pose p = followPose();
+        const neckfx::Vec c = fromCar();
+        const neckfx::Vec to = neckfx::unit(neckfx::Vec{-c.x, -c.y, float(aim) - c.z});
+        return neckfx::dot(to, p.forward.vec()) > 0.999999f && std::fabs(p.right.z) < 1e-5f && p.up.z > 0.5f && sound(p);
+    };
+    {
+        g_chaser = Chaser();
+        g_testNow += 16;
+        const double yaw = noseYaw(d) + 40 / kRad;  // the view 40 degrees round from behind the car
+        float step = 0, most = 0;
+        neckfx::Vec was{};
+        bool level = true;
+        for (int i = 0; i < 30; i++) {
+            chaseYaw(yaw);
+            frame(15);
+            const neckfx::Vec c = fromCar();
+            if (i == 0) {
+                const neckfx::Vec g{float(-6.5 * std::sin(d.head)), float(-6.5 * std::cos(d.head)), 1.9f};
+                step = std::sqrt(neckfx::dot(c + g * -1.f, c + g * -1.f));
+            } else {
+                most = std::max(most, std::sqrt(neckfx::dot(c + was * -1.f, c + was * -1.f)));
+            }
+            was = c;
+            level = level && std::fabs(followPose().right.z) < 1e-5f && sound(followPose());
+        }
+        CHECK(step < 0.1f, "the first frame: hardly off the game's own camera (no cut)");
+        CHECK(most < 0.5f && most > 0.05f, "then eased over, no more than half a metre a frame");
+        CHECK(level, "level and square all the way");
+        CHECK(ours(yaw) && looksAtCar(), "after a third of a second: 5.5 m behind the view's direction, 1.6 m up, looking at the car");
+        CHECK(std::fabs(followPose().right.pad - 0.25f) < 1e-6f, "(what else the game keeps in the camera's axes is left)");
+    }
+    // every frame from the car's place on that frame, the mod's word or not
+    {
+        const double yaw = noseYaw(d) + 40 / kRad;
+        bool good = true;
+        for (int i = 0; i < 40; i++) {
+            if (i % 3 == 0) chaseYaw(yaw);  // (the mod isn't run on two frames of three)
+            frame(30, 10, 25);
+            good = good && ours(yaw) && looksAtCar();
+        }
+        CHECK(good, "at 108 km/h in a bend, the mod run on one frame in three: on the car every frame, to the millimetre");
+        // the yaw carried on at its turning speed between the mod's words, for a tenth of a second at most
+        const uint32_t at = d.ms;  // (the game's time when the mod's word comes)
+        chaseYaw(yaw, 1.0);
+        frame(30);
+        for (int i = 0; i < 3; i++) frame(30);
+        const double carried = double(d.ms - at) / 1000;
+        CHECK(ours(yaw + carried) && carried > 0.04, "three frames with no word: the view turned on at its speed");
+        for (int i = 0; i < 12; i++) frame(30);
+        CHECK(ours(yaw + 0.1), "but no further than a tenth of a second's turn");
+        // twice in a frame (both calls for the same camera): the second changes nothing
+        chaseYaw(yaw);
+        frame(30);
+        const Pose once = followPose();
+        const uint32_t frames = g_chaseFrames.load();
+        finalizeAt(kFollowCallB);
+        CHECK(same(once, followPose()) && g_chaseFrames.load() == frames, "the second call in a frame changes nothing");
+        // the road's slope, as the mod's cameras had it: the camera rises with the road behind the car
+        chaseYaw(yaw, 0, ",\"gx\":0.1,\"gy\":0");
+        chase("{\"on\":1,\"yaw\":0,\"rate\":0,\"dist\":5.5,\"height\":1.6,\"aim\":0.7,\"gx\":0.1,\"gy\":0.05,\"fov\":62}");
+        frame(30);
+        CHECK(std::fabs(fromCar().z - (1.6 - 0.55)) < 2e-3, "a road falling away behind: the camera 0.55 m lower");
+        chase("{\"on\":1,\"yaw\":0,\"rate\":0,\"dist\":5.5,\"height\":1.6,\"aim\":0.7,\"gx\":-0.9,\"gy\":0,\"fov\":62}");
+        frame(30);
+        CHECK(std::fabs(fromCar().z - (1.6 + 0.6 * 5.5)) < 2e-3, "and no steeper than the mod's own limit");
+        // across the line between two of the game's 32 m squares
+        d.x = 129.0, d.y = 191.0;
+        chaseYaw(0.3);
+        frame(0);
+        const Pose c = followPose(), v = carPose();
+        CHECK(ours(0.3) && (c.at.sx != v.at.sx || c.at.sy != v.at.sy) && c.at.x >= 0 && c.at.x < 32 && c.at.y >= 0 && c.at.y < 32,
+              "the camera in the next square from the car's: placed right, kept as the game keeps a place");
+    }
+    // the lens
+    {
+        chaseYaw(0.3);
+        frame(0);
+        CHECK(std::fabs(lensOf(50) - 62) < 1e-4f, "the game's field of view of 50 is stored as the mod's 62");
+        CHECK(std::fabs(lensOf(0.5f) - 0.5f) < 1e-6f && lensOf(300) == 300, "what is no field of view goes through as it is");
+        g_testNow += 200;
+        CHECK(lensOf(50) == 50, "not placed for a moment (another camera's frame): the game's own");
+        chase("{\"on\":1,\"yaw\":0.3,\"rate\":0,\"dist\":5.5,\"height\":1.6,\"aim\":0.7,\"fov\":0}");
+        frame(0);
+        CHECK(lensOf(50) == 50, "no field of view asked for: the game's own");
+        Regs r = g_regs;
+        r.rcx = reinterpret_cast<uint64_t>(g_frame);
+        memset(&g_seen, 0, sizeof(g_seen));
+        go(&r, g_image + kLensStore);
+        CHECK(true, "(the store's thunk comes back)");
+    }
+    // the mod stops: eased back to the game's own camera, then nothing is written
+    {
+        chaseYaw(noseYaw(d) + 1.0);
+        for (int i = 0; i < 30; i++) chaseYaw(noseYaw(d) + 1.0), frame(20);
+        CHECK(ours(noseYaw(d) + 1.0), "(placed)");
+        chase("{\"on\":0}");
+        frame(20);
+        const neckfx::Vec first = fromCar();
+        CHECK(std::fabs(first.x + 5.5 * std::cos(noseYaw(d) + 1.0)) < 0.2 && std::fabs(first.z - 1.6) < 0.05,
+              "switched off: the first frame hardly off where it was (no cut)");
+        const float mid = lensOf(50);
+        for (int i = 0; i < 6; i++) frame(20);
+        CHECK(mid > 60 && lensOf(50) < mid && lensOf(50) > 50, "the lens eases back with it");
+        for (int i = 0; i < 30; i++) frame(20);
+        d.frame(20, 0, 0), gameFollow(d);
+        game = followPose();
+        tick();
+        finalizeAt(kFollowCallA);
+        CHECK(same(game, followPose()) && lensOf(50) == 50, "after a third of a second: the game's own camera and lens, untouched");
+        // the mod's word stays away (the phone, a menu): the same, after 0.4 s of the game's time
+        for (int i = 0; i < 30; i++) chaseYaw(noseYaw(d) + 1.0), frame(20);
+        CHECK(ours(noseYaw(d) + 1.0), "(placed again)");
+        for (int i = 0; i < 20; i++) g_chaseAt.store(g_testNow), frame(20);
+        CHECK(ours(noseYaw(d) + 1.0), "a third of a second without a word: still placed");
+        for (int i = 0; i < 40; i++) g_chaseAt.store(g_testNow), frame(20);
+        d.frame(20, 0, 0), gameFollow(d);
+        game = followPose();
+        finalizeAt(kFollowCallA);
+        CHECK(same(game, followPose()), "no word for longer: back to the game's own camera");
+        // the game paused (its clock stands still, the frames go on): the camera stays where it is
+        for (int i = 0; i < 30; i++) chaseYaw(0.5), frame(20);
+        const Pose held = followPose();
+        bool stays = true;
+        for (int i = 0; i < 90; i++) {
+            put(kGameStep, 0.f);
+            gameFollow(d);
+            g_testNow += 16;
+            finalizeAt(kFollowCallA);
+            stays = stays && same(held, followPose());
+        }
+        CHECK(stays, "paused for a second and a half: the camera stays put");
+    }
+    // only the camera that shows, only in third person, only while driving
+    {
+        for (int i = 0; i < 30; i++) chaseYaw(0.5), frame(20);
+        static uint8_t cutscene[0x100];
+        shows(cutscene);
+        chaseYaw(0.5);
+        d.frame(20, 0, 0), gameFollow(d);
+        game = followPose();
+        tick();
+        finalizeAt(kFollowCallA);
+        CHECK(same(game, followPose()), "another camera shows (a cutscene): the follow camera is left alone");
+        for (int i = 0; i < 30; i++) chaseYaw(0.5), frame(20);
+        shows(g_fcam);
+        chaseYaw(0.5);
+        frame(20);
+        const neckfx::Vec back = fromCar();
+        CHECK(std::fabs(back.x + 6.5 * std::sin(d.head)) < 0.2 && std::fabs(back.y + 6.5 * std::cos(d.head)) < 0.2,
+              "it shows again: eased in anew from the game's own place");
+        for (int i = 0; i < 30; i++) chaseYaw(0.5), frame(20);
+        CHECK(ours(0.5), "(and placed)");
+        setI32(g_view, kViewMode, kFirstPerson);
+        g_chasedJson[0] = 0;
+        for (int i = 0; i < 40; i++) chaseYaw(0.5), frame(20);
+        d.frame(20, 0, 0), gameFollow(d);
+        game = followPose();
+        finalizeAt(kFollowCallA);
+        CHECK(same(game, followPose()) && has(g_chasedJson, "\"first\":true"), "the game in first person: left alone, and the mod is told");
+        setI32(g_view, kViewMode, kThird);
+        for (int i = 0; i < 30; i++) chaseYaw(0.5), frame(20);
+        CHECK(ours(0.5), "(third person again: placed)");
+        chaseYaw(0.5);
+        d.frame(20, 0, 0), gameFollow(d);
+        game = followPose();
+        tick(false);
+        finalizeAt(kFollowCallA);
+        CHECK(same(game, followPose()) && g_chaseCar.load() == nullptr, "out of the driver's seat: left alone at once");
+        // a place that can't be right (the game's own camera 100 m from ours): nothing is written
+        for (int i = 0; i < 30; i++) chaseYaw(0.5), frame(20);
+        chaseYaw(0.5);
+        d.frame(20, 0, 0), gameFollow(d, 100);
+        game = followPose();
+        tick();
+        finalizeAt(kFollowCallA);
+        CHECK(same(game, followPose()) && g_chaseFarOff.load() == 1, "100 m from the game's own camera: nothing written");
+        // a look behind as it starts: no easing through the car
+        g_chaser = Chaser();
+        chaseYaw(noseYaw(d) + 3.14159265);
+        frame(20);
+        CHECK(ours(noseYaw(d) + 3.14159265) && looksAtCar(), "a look behind held as it starts: there at once");
+        // what the mod is told, twice a second
+        g_chasedSaid = 0;
+        g_chasedJson[0] = 0;
+        for (int i = 0; i < 125; i++) chaseYaw(0.5), frame(20);  // two seconds
+        CHECK(g_chasedSaid >= 3 && g_chasedSaid <= 5 && has(g_chasedJson, "\"ok\":true,\"frames\":3") && has(g_chasedJson, "\"lens\":true"),
+              "the mod is told twice a second how many frames were placed");
+        CHECK(has(g_logged, "the one camera places the view"), "and the log says once that it works");
+        // nonsense from the mod
+        chase("{\"on\":1,\"yaw\":\"x\"}");
+        CHECK(!g_chaseView.on, "no yaw: not on");
+        chase("{\"on\":1,\"yaw\":1e30,\"dist\":-4,\"height\":900,\"fov\":999}");
+        CHECK(!g_chaseView.on, "a yaw that is no angle: not on");
+        chase("{\"on\":1,\"yaw\":1,\"dist\":-4,\"height\":900,\"fov\":999,\"rate\":1e9}");
+        CHECK(g_chaseView.on && g_chaseView.dist == 1 && g_chaseView.height == 15 && g_chaseView.lens == 120 && g_chaseView.rate == 20,
+              "values out of range are held to it");
+        chase("garbage");
+        CHECK(!g_chaseView.on, "not JSON: off");
+    }
+    // The rule worked out here on every drawn frame ("rule"): main.lua's own, from the car's place on each frame. The
+    // mod's word brings the rule's numbers, a held look, and where its own swing is, to begin from.
+    {
+        int anew = 1;
+        double modYaw = 0;  // the mod's own swing, from the nose (radians): where the rule begins
+        const auto rule = [&](double look = 0, double v = 0, const char* more = "") {
+            const double nose = noseYaw(d);
+            char json[640];
+            snprintf(json, sizeof(json), "{\"on\":1,\"yaw\":%.9g,\"dist\":5.5,\"height\":1.6,\"aim\":0.7,\"gx\":0,\"gy\":0,"
+                     "\"fov\":62,\"rule\":1,\"swing\":0.9,\"lag\":5,\"ease\":8,\"dead\":0.13962634,\"din\":0.8,\"still\":0.7,"
+                     "\"quiet\":0.04363323,\"turn\":0.13962634,\"dslide\":0.10471976,\"straight\":0.01745329,"
+                     "\"doff\":0.01745329,\"far\":2.0943951,\"look\":%.9g,\"tvx\":%.9g,\"tvy\":%.9g,\"anew\":%d%s}",
+                     nose + modYaw + look, look, v * std::cos(nose), v * std::sin(nose), anew, more);
+            chase(json);
+        };
+        // where the view looks along, in the mod's measure, and how far that is round from behind the nose (degrees,
+        // + = towards the car's right)
+        const auto viewYaw = [&] {
+            const neckfx::Vec c = fromCar();
+            return std::atan2(-c.y, -c.x);
+        };
+        const auto turned = [&] { return std::remainder(noseYaw(d) - viewYaw(), 6.283185307179586) * kRad; };
+        const auto settle = [&](double v) {
+            g_chaser = Chaser();
+            modYaw = 0;
+            for (int i = 0; i < 40; i++) rule(0, v), frame(v);
+        };
+        settle(20);
+        CHECK(ours(noseYaw(d)) && looksAtCar(), "rule: straight on, behind the nose, 5.5 m back and 1.6 m up as ever");
+
+        // a slow tight turn: the view trails the nose by the spring's lag (twice the turning speed over cam_lag), the
+        // same on every frame whether the mod is run on it or not
+        const Drive from = d;
+        const uint64_t nowWas = g_testNow;
+        std::vector<double> every, third;
+        for (int pass = 0; pass < 2; pass++) {
+            d = from, g_testNow = nowWas;
+            settle(3);
+            for (int i = 0; i < 300; i++) {
+                if (pass == 0 || i % 3 == 0) rule(0, 3);
+                frame(3, 0, 40);
+                (pass == 0 ? every : third).push_back(turned());
+            }
+        }
+        double apart = 0, jerk = 0;
+        for (size_t i = 0; i < every.size(); i++) apart = std::max(apart, std::fabs(every[i] - third[i]));
+        for (size_t i = 2; i < every.size(); i++)
+            jerk = std::max(jerk, std::fabs(every[i] - 2 * every[i - 1] + every[i - 2]));
+        // (twice the turning speed over cam_lag is 16 degrees; a third of a degree less at 60 frames a second, where
+        // each frame sees the nose where it was at the frame's start)
+        CHECK(std::fabs(every.back() + 15.67) < 0.2, "a slow tight turn: the view trails the nose by 16 degrees, as the mod's spring has it");
+        CHECK(apart < 1e-3, "the same view on every frame with the mod run on one frame in three as on all of them");
+        CHECK(jerk < 0.05, "and no step in it: its turning changes by under a twentieth of a degree from frame to frame");
+
+        // the dead point: the car swivels a few degrees and back, the view rests
+        settle(20);
+        const double rest = viewYaw();
+        double moved = 0;
+        for (int i = 0; i < 120; i++) {
+            rule(0, 20), frame(20, 0, i < 30 ? 10 : (i < 90 ? -10 : 10));  // 5 degrees right, 5 left of straight, back
+            moved = std::max(moved, std::fabs(std::remainder(viewYaw() - rest, 6.283185307179586)) * kRad);
+        }
+        CHECK(moved < 0.01, "the car swivels 5 degrees each way: the view rests (the dead point)");
+
+        // a slide of 30 degrees to the right, held: the view goes 27 of them (cam_swing 0.9), eased, never jumping
+        settle(20);
+        double was = 0, most = 0, early = 0;
+        bool onward = true, good = true;
+        for (int i = 0; i < 420; i++) {
+            rule(0, 20), frame(20, 30, 0);
+            const double t = turned();
+            most = std::max(most, std::fabs(t - was));
+            onward = onward && t >= was - 1e-3;
+            was = t;
+            if (i == 5) early = t;
+            good = good && looksAtCar();
+        }
+        CHECK(std::fabs(was - 27) < 0.3, "a held slide of 30 degrees: the view is 27 degrees round towards where the car goes");
+        CHECK(early < 1 && most < 1.0 && most > 0.1 && onward && good,
+              "eased there: at rest for the first tenth of a second, never a degree a frame, never back");
+        // the same slide at 30 and at 120 frames a second: the same view, a second in (while it turns at its fastest,
+        // 40 degrees a second: within what a frame of 30 a second makes of that) and once it is there
+        double at30 = 0, at120 = 0, end30 = 0, end120 = 0;
+        for (int rate : {30, 120}) {
+            settle(20);
+            for (int i = 0; i < rate * 3; i++) {
+                rule(0, 20);
+                d.frame(20, 30, 0, 1.0 / rate), gameFollow(d), tick(), finalizeAt(kFollowCallA);
+                if (i == rate - 1) (rate == 30 ? at30 : at120) = turned();
+            }
+            (rate == 30 ? end30 : end120) = turned();
+        }
+        CHECK(at30 > 8 && std::fabs(at30 - at120) < 2.5 && std::fabs(end30 - end120) < 0.3 && std::fabs(end120 - 27) < 1.5,
+              "the same view at 30 and at 120 frames a second: a second into the slide, and at its end");
+        // let go: back behind the nose
+        for (int i = 0; i < 360; i++) rule(0, 20), frame(20);
+        CHECK(std::fabs(turned()) < 0.2, "the slide over: behind the nose again");
+        // backing up: the car goes the other way from its nose, and the view stays behind the nose
+        settle(0);
+        for (int i = 0; i < 180; i++) rule(0, 0), frame(8, 180, 0);
+        CHECK(std::fabs(turned()) < 0.2, "backing up: no swing");
+        // the player's look, on top
+        settle(20);
+        rule(3.14159265, 20);
+        frame(20);
+        CHECK(ours(noseYaw(d) + 3.14159265) && looksAtCar(), "a look behind: there at once");
+        rule(0, 20);
+        frame(20);
+        CHECK(ours(noseYaw(d)), "and back at once");
+        // His word (Dec 23, 3:35 AM): "make sure there is no more camera switches ... the reverse camera is still a
+        // switch ... make sure they aren't switches, and it is using the new frame by frame method". With "looks"
+        // (seconds) in the mod's word, a look is swung round the car on every drawn frame, and back.
+        {
+            const double kPi = 3.14159265358979;
+            const char* quick = ",\"looks\":0.3";
+            // how far the view has gone round the car since MARK (degrees, + = counter-clockwise), frame by frame
+            double round = 0, before = 0, mostStep = 0, least = 0;
+            bool good = true;
+            const auto mark = [&] { round = mostStep = least = 0, good = true, before = viewYaw() - noseYaw(d); };
+            const auto look = [&](double to, const char* more, int frames, double v = 20, double slide = 0) {
+                for (int i = 0; i < frames; i++) {
+                    rule(to, v, more), frame(v, slide);
+                    const double now = viewYaw() - noseYaw(d), step = std::remainder(now - before, 2 * kPi) * kRad;
+                    before = now, round += step;
+                    mostStep = std::max(mostStep, std::fabs(step)), least = std::min(least, step);
+                    good = good && looksAtCar();
+                }
+            };
+            settle(20);
+            mark();
+            look(kPi, quick, 1);
+            const double first = round;
+            look(kPi, quick, 17);
+            CHECK(first > 0.5 && first < 8 && round > 169 && round < 180 && mostStep < 18 && least > -1e-3 && good,
+                  "a look behind is swung round the car: begun softly, under 18 degrees in any frame, never back, on the car "
+                  "on every frame, and all but there in 0.3 s");
+            look(kPi, quick, 60);
+            CHECK(std::fabs(round - 180) < 0.02 && ours(noseYaw(d) + kPi) && looksAtCar(), "then exactly behind, and at rest there");
+            mark();
+            look(0, quick, 18);
+            const double back = round;
+            look(0, quick, 60);
+            CHECK(back < -169 && mostStep < 18 && std::fabs(round + 180) < 0.02 && ours(noseYaw(d)) && good,
+                  "let go: swung back the way it came, to exactly behind the nose");
+            // to a side and on: the short way round each time
+            mark();
+            look(kPi / 2, quick, 80);
+            const double side = round;
+            look(kPi, quick, 80);
+            const double behind = round;
+            look(-kPi / 2, quick, 80);
+            const double other = round;
+            look(0, quick, 80);
+            CHECK(std::fabs(side - 90) < 0.05 && std::fabs(behind - 180) < 0.05 && std::fabs(other - 270) < 0.05 &&
+                  std::fabs(round - 360) < 0.05 && mostStep < 9 && good && ours(noseYaw(d)),
+                  "to a side, on to behind, on to the other side, let go: a quarter turn each, the short way, never 9 degrees a frame");
+            // one side straight to the other (the stick thrown across): back past the view behind the car
+            mark();
+            look(kPi / 2, quick, 80);
+            look(-kPi / 2, quick, 80);
+            const double across = round;
+            look(0, quick, 80);
+            CHECK(std::fabs(across + 90) < 0.05 && std::fabs(round) < 0.05, "from one side to the other: through the view behind the car");
+            // let go of a tenth of a second in: it turns back from where it has got to
+            mark();
+            look(kPi, quick, 6);
+            const double part = round;
+            look(0, quick, 4);
+            const double on = round;
+            look(0, quick, 80);
+            CHECK(part > 60 && part < 110 && on > part - 30 && on < part + 15 && mostStep < 18 && std::fabs(round) < 0.05 && good,
+                  "let go of a tenth of a second in: no jump back, the view turns round from where it has got to");
+            // pressed again as it comes back: on round to behind from there
+            mark();
+            look(kPi, quick, 80);
+            look(0, quick, 6);
+            look(kPi, quick, 80);
+            CHECK(std::fabs(round - 180) < 0.05 && mostStep < 18, "pressed again on its way back: round to behind again from there");
+            look(0, quick, 80);
+            // the same swing at 30 and at 120 frames a second
+            double at[2] = {0, 0};
+            int n = 0;
+            for (int rate : {30, 120}) {
+                settle(20);
+                for (int i = 0; i < rate / 5; i++) {
+                    rule(kPi, 20, quick);
+                    d.frame(20, 0, 0, 1.0 / rate), gameFollow(d), tick(), finalizeAt(kFollowCallA);
+                }
+                at[n++] = std::remainder(viewYaw() - noseYaw(d), 2 * kPi) * kRad;
+            }
+            CHECK(at[0] > 140 && at[0] < 155 && std::fabs(at[0] - at[1]) < 0.3, "the same swing at 30 and at 120 frames a second");
+            // the reversing view's own pace
+            settle(20);
+            mark();
+            look(kPi, ",\"looks\":0.5", 30);
+            const double half = round;
+            look(kPi, ",\"looks\":0.5", 90);
+            CHECK(half > 169 && half < 180 && mostStep < 11 && std::fabs(round - 180) < 0.02 && good,
+                  "at half a second (the view behind when backing up): all but there in half a second, under 11 degrees a frame");
+            // which way round: on round the side the view already leans to (in a slide), else counter-clockwise
+            double way[2] = {0, 0};
+            n = 0;
+            for (double slide : {30.0, -30.0}) {
+                settle(20);
+                for (int i = 0; i < 300; i++) rule(0, 20), frame(20, slide, 0);
+                mark();
+                look(kPi, quick, 5, 20, slide);
+                way[n++] = round;
+            }
+            CHECK(way[0] < -20 && way[1] > 20, "in a slide the look goes on round the side the view leans to");
+            // The mod stands aside (the phone, the game's wheel) or falls silent with the view behind: the look swings
+            // back first, then the view is eased to the game's own. Never a cut, and it doesn't stay behind.
+            for (int silent = 0; silent < 2; silent++) {
+                settle(20);
+                look(kPi, quick, 80);
+                mark();
+                if (!silent) chase("{\"on\":0}");
+                bool whole = true;
+                for (int i = 0; i < 150; i++) {
+                    frame(20);
+                    const double now = viewYaw() - noseYaw(d), step = std::remainder(now - before, 2 * kPi) * kRad;
+                    before = now, mostStep = std::max(mostStep, std::fabs(step));
+                    whole = whole && sound(followPose());
+                }
+                d.frame(20, 0, 0), gameFollow(d);
+                const Pose game = followPose();
+                tick();
+                finalizeAt(kFollowCallA);
+                CHECK(mostStep < 18 && whole && same(game, followPose()),
+                      silent ? "the mod silent with the view behind: swung back, then the game's own camera, no cut"
+                             : "switched off with the view behind: swung back, then the game's own camera, no cut");
+            }
+            // a look held as the camera comes, the game's own view behind the car: the view comes first (a third of
+            // a second), then the look is swung round from there
+            g_chaser = Chaser();
+            for (int i = 0; i < 40; i++) frame(20);
+            mark();
+            look(kPi, quick, 20);
+            const double start = round;
+            look(kPi, quick, 100);
+            CHECK(std::fabs(start) < 1 && mostStep < 18 && ours(noseYaw(d) + kPi) && looksAtCar(),
+                  "a look held as the camera comes: no cut to it, swung round once the view is whole");
+            look(0, quick, 80);
+            // the game's own view looks behind as well (its own look behind): ours comes looking that way, no swing
+            const auto gameBehind = [&](bool word) {
+                if (word) rule(kPi, 20, quick);
+                d.frame(20, 0, 0), gameFollow(d, 6.5, 1.9, 180), tick(), finalizeAt(kFollowCallA);
+            };
+            for (int i = 0; i < 40; i++) frame(20);  // (the mod's word of before has gone stale)
+            g_chaser = Chaser();
+            for (int i = 0; i < 10; i++) gameBehind(false);
+            double jump = 0;
+            for (int i = 0; i < 60; i++) {
+                const neckfx::Vec was = fromCar();
+                gameBehind(true);
+                const neckfx::Vec now = fromCar(), moved = now + was * -1.f;
+                jump = std::max(jump, double(std::sqrt(neckfx::dot(moved, moved))));
+            }
+            CHECK(jump < 0.2 && ours(noseYaw(d) + kPi) && looksAtCar(),
+                  "the game's own view behind as well: ours comes looking that way, eased from it, no swing");
+            for (int i = 0; i < 40; i++) rule(0, 20, quick), frame(20);
+            CHECK(has(g_helloJson, "\"looks\":true"), "the hello says the plugin swings the looks");
+            chase("{\"on\":1,\"yaw\":0,\"rule\":1,\"looks\":99}");
+            CHECK(g_chaseView.looks == 3, "a swing of 99 seconds is held to 3");
+            chase("{\"on\":1,\"yaw\":0,\"rule\":1,\"looks\":-1}");
+            CHECK(g_chaseView.looks == 0, "and one under nothing is none");
+        }
+        // over to the wheelie camera's place, the mod run on two frames of three: lower, further off and to the side.
+        // How uneven the camera's way is: the most its step changes from one frame to the next, millimetres
+        {
+            const auto over = [&](bool glides) {
+                settle(10);
+                neckfx::Vec c0 = fromCar(), step0{};
+                double worst = 0, t = 0, height = 1.6, dist = 5.5;
+                for (int i = 0; i < 210; i++, t += 1.0 / 60) {
+                    if (i % 3 != 1) {  // (as it was: the mod works the way over out, on its own frames)
+                        const double u = std::min(t / 0.9, 1.0), e = glides ? 1 : u * u * (3 - 2 * u);
+                        height = 1.6 - 1.1 * e, dist = 5.5 + 0.5 * e;
+                        char json[640];
+                        const double nose = noseYaw(d), look = 30 / kRad;
+                        snprintf(json, sizeof(json), "{\"on\":1,\"yaw\":%.9g,\"dist\":%.6g,\"height\":%.6g,\"aim\":0.7,"
+                                 "\"fov\":62,\"rule\":1,\"look\":%.9g,\"looks\":%g%s,\"tvx\":%.9g,\"tvy\":%.9g,\"anew\":%d}",
+                                 nose + look, dist, height, look, glides ? 1.3 : 0.9, glides ? ",\"glide\":1.3" : "",
+                                 10 * std::cos(nose), 10 * std::sin(nose), anew);
+                        chase(json);
+                    }
+                    frame(10);
+                    const neckfx::Vec c = fromCar(), step = c + c0 * -1.f, change = step + step0 * -1.f;
+                    if (i > 1) worst = std::max(worst, 1000 * double(std::sqrt(neckfx::dot(change, change))));
+                    c0 = c, step0 = step;
+                }
+                return worst;
+            };
+            const double before = over(false), after = over(true);
+            printf("     over to the wheelie camera, unevenness: %.1f mm a frame in the mod's steps, %.1f glided\n", before, after);
+            CHECK(after < before / 3 && after < 12, "the wheelie camera's place is glided to: no steps on the way");
+            CHECK(ours(noseYaw(d) + 30 / kRad, 6.0, 0.5) && looksAtCar(), "and there: 6 m off, half a metre up, 30 degrees round");
+            CHECK(has(g_helloJson, "\"glides\":true"), "the hello says the plugin does that");
+            settle(20);
+            CHECK(ours(noseYaw(d)), "with no glide asked for a place is there at once, as ever");
+        }
+        // the game paused: its clock stands, the view stays
+        for (int i = 0; i < 120; i++) rule(0, 20), frame(20, 30, 0);
+        const double held = turned();
+        for (int i = 0; i < 30; i++) rule(0, 20), gameFollow(d), tick(), finalizeAt(kFollowCallA);
+        CHECK(held > 3 && std::fabs(turned() - held) < 1e-3, "paused in a slide: the view as it was");
+        // it begins where the mod's own swing is
+        g_chaser = Chaser();
+        modYaw = 20 / kRad;
+        rule(0, 20), frame(20);
+        CHECK(std::fabs(std::remainder(g_chaser.rule.yaw() - (noseYaw(d) + modYaw), 6.283185307179586)) < 1e-4,
+              "the first frame: the rule begins where the mod's own swing is");
+        // the mod began its swing anew (the car put back on the road): at once behind where the mod has it
+        modYaw = 0;
+        for (int i = 0; i < 240; i++) rule(0, 20), frame(20, 30, 0);
+        CHECK(turned() > 20, "(swung into a slide)");
+        anew++;
+        rule(0, 20), frame(20);
+        CHECK(ours(noseYaw(d)), "the mod's swing begun anew: the view is where the mod has it, at once");
+        // the mod silent while the view is eased back to the game's camera: the rule goes on by itself
+        for (int i = 0; i < 12; i++) frame(20, 30, 0);
+        CHECK(g_chaser.rule.begun() && std::isfinite(g_chaser.rule.yaw()), "(the mod silent for a fifth of a second: the rule goes on)");
+        // not asked for: the mod's own yaw, as the first one camera had it
+        chaseYaw(noseYaw(d) + 40 / kRad);
+        frame(20);
+        CHECK(ours(noseYaw(d) + 40 / kRad) && !g_chaser.rule.begun(), "no \"rule\" in the mod's word: the mod's own yaw");
+        chase("{\"on\":1,\"yaw\":0,\"rule\":1,\"lag\":999,\"swing\":7,\"dead\":-1,\"din\":0,\"far\":9,\"tvx\":1e9,\"anew\":-5}");
+        CHECK(g_chaseView.rule && g_chaseView.set.lag == 40 && g_chaseView.set.swing == 1.5f && g_chaseView.set.dead == 0 &&
+              g_chaseView.set.deadIn == 0.05f && std::fabs(g_chaseView.set.farthest - 3.1416f) < 1e-6f && g_chaseView.tvx == 200 &&
+              g_chaseView.anew == 0, "its values out of range are held to it");
+        // a word with "part" changes what moves and nothing else
+        chase("{\"on\":1,\"yaw\":0.5,\"rule\":1,\"dist\":7,\"height\":2,\"fov\":70,\"looks\":0.3,\"lag\":6}");
+        chase("{\"on\":1,\"part\":1,\"yaw\":0.25,\"rate\":1,\"look\":0.1,\"anew\":3,\"gx\":0,\"gy\":0,\"tvx\":4,\"tvy\":5}");
+        CHECK(g_chaseView.on && g_chaseView.rule && g_chaseView.dist == 7 && g_chaseView.height == 2 &&
+              g_chaseView.lens == 70 && g_chaseView.looks == 0.3f && g_chaseView.set.lag == 6 &&
+              g_chaseView.yaw == 0.25f && g_chaseView.rate == 1 && g_chaseView.look == 0.1f && g_chaseView.anew == 3 &&
+              g_chaseView.tvx == 4 && g_chaseView.tvy == 5, "a word with part: what moves is new, the rest is kept");
+        chase("{\"on\":1,\"part\":1,\"yaw\":nan}");
+        CHECK(!g_chaseView.on, "a part whose yaw is no number: off for that word");
+        chase("{\"on\":1,\"part\":1,\"yaw\":0.5}");
+        CHECK(g_chaseView.on && g_chaseView.yaw == 0.5f && g_chaseView.dist == 7, "and on again with the next");
+        chase("{\"on\":0}");
+        chase("{\"on\":1,\"part\":1,\"yaw\":0.25}");
+        CHECK(!g_chaseView.on, "part of a word with no whole one before it: left alone");
+        chase("{\"on\":1,\"yaw\":0,\"rule\":1}");
+        const chasefx::Settings built;
+        CHECK(g_chaseView.set.swing == built.swing && g_chaseView.set.lag == built.lag && g_chaseView.set.dead == built.dead &&
+              g_chaseView.set.farthest == built.farthest, "and the ones not said are main.lua's as built");
+        CHECK(has(g_helloJson, "\"rule\":true"), "the hello says the plugin can");
+    }
+    // the look by itself (chasefx.h)
+    {
+        chasefx::Look l;
+        const float dt = 1 / 60.f, pi = chasefx::kPi;
+        CHECK(l.at() == 0 && l.step(pi, 0, dt) == chasefx::wrap(pi) && l.step(0.5f, 0.01f, dt) == 0.5f,
+              "no time for the swing (0, or under a fiftieth of a second): there at once");
+        l.set(0);
+        const float one = l.step(pi, 0.3f, dt);
+        CHECK(one > 0.01f && one < 0.15f && l.step(pi, 0.3f, 0) == one && l.step(pi, 0.3f, 5) == one && l.step(pi, 0.3f, NAN) == one,
+              "a frame of no length, of five seconds or of no number: the look as it was");
+        CHECK(std::isfinite(l.step(NAN, 0.3f, dt)) && std::isfinite(l.step(pi, NAN, dt)), "no number for the look or its time: still a number");
+        // straight on with no lean: counter-clockwise; with a lean the other way: clockwise
+        l.set(0);
+        const float ccw = l.step(pi, 0.3f, dt, 0);
+        l.set(0);
+        const float cw = l.step(pi, 0.3f, dt, -0.2f);
+        CHECK(ccw > 0 && cw < 0 && std::fabs(ccw + cw) < 1e-6f, "straight across with nothing else to go by: by the lean");
+        // a second of a quarter-second swing at 240 frames a second: never past the look, and there in the end
+        l.set(0);
+        bool within = true;
+        for (int i = 0; i < 240; i++) within = within && l.step(pi / 2, 0.25f, 1 / 240.f) <= pi / 2 + 1e-5f;
+        CHECK(within && l.at() == pi / 2, "from rest it never swings past the look, and ends exactly on it");
+        // one long frame (a quarter of a second) can't overshoot either
+        l.set(0);
+        const float lump = l.step(pi / 2, 0.3f, 0.25f);
+        CHECK(lump > 1.2f && lump <= pi / 2, "one long frame: most of the way, not past it");
+        // round and round: the look stays within half a turn each way
+        l.set(0);
+        bool held = true;
+        const float asks[] = {pi / 2, pi, -pi / 2, 0, -pi / 2, -pi, pi / 2, pi, 0};
+        for (float to : asks)
+            for (int i = 0; i < 90; i++) held = held && std::fabs(l.step(to, 0.3f, dt)) <= pi + 2e-3f;
+        CHECK(held && l.at() == 0, "looks round and round: the angle stays within half a turn, and ends on none");
+    }
+    // the rule by itself (chasefx.h): the car's travel
+    {
+        const chasefx::Settings set;
+        const float dt = 1 / 30.f;
+        // begun with no travel known, the car already at 250 km/h: the swing is there within a few frames
+        chasefx::Rule r;
+        r.start(0);
+        float yaw = 0;
+        for (int i = 0; i < 90; i++) yaw = r.step(0, 70 * dt * std::cos(0.5f), 70 * dt * std::sin(0.5f), dt, set);
+        CHECK(std::fabs(yaw - 0.45f) < 0.01f, "begun at 250 km/h with no travel known: the view swings into the slide all the same");
+        // the travel known as none (a respawn), the car rolling fast: the same
+        r.start(0, true, 0, 0);
+        for (int i = 0; i < 90; i++) yaw = r.step(0, 70 * dt * std::cos(0.5f), 70 * dt * std::sin(0.5f), dt, set);
+        CHECK(std::fabs(yaw - 0.45f) < 0.01f, "nor does a travel of nothing at 250 km/h keep the swing away");
+        // one frame's jump (the car put somewhere else: further than a quarter of a second's travel, as main.lua has
+        // it) is no travel: the view stays
+        bool still = true;
+        for (float jump : {6.4f, 30.f, 500.f}) {
+            r.start(0, true, 20, 0);
+            for (int i = 0; i < 60; i++) yaw = r.step(0, 20 * dt, 0, dt, set);
+            still = still && std::fabs(yaw) < 1e-4f;
+            yaw = r.step(0, 20 * dt, jump, dt, set);
+            for (int i = 0; i < 30; i++) yaw = r.step(0, 20 * dt, 0, dt, set), still = still && std::fabs(yaw) < 1e-4f;
+        }
+        CHECK(still, "the car put 6, 30 or 500 m aside in one frame: nothing swings");
+        // a frame of no length, or of nonsense: the view as it was
+        const float was = r.yaw();
+        CHECK(r.step(0.3f, 1, 1, 0, set) == was && r.step(NAN, 1, 1, dt, set) == was && r.step(0.3f, 1, 1, 5, set) == was &&
+              std::isfinite(r.step(0, NAN, 0, dt, set)), "a frame of no length, or with no number in it, changes nothing");
+    }
+    // His report (Dec 23, 2:49 AM): "with the frame by frame chase cam, I lose about 20 FPS". ViceHook's guarded read
+    // asks Windows about the pages on every call; six of them on every frame were the loss. A place that reads asks
+    // once, then reads what is there.
+    {
+        static uint8_t pages[3 * 4096];
+        uint64_t cell = 0x1122334455667788ull, got = 0;
+        Peek k;
+        g_asks = 0;
+        CHECK(peek(k, &cell, &got, 8) && got == cell && g_asks == 1, "the first read at a place asks ViceHook");
+        cell = 7;
+        bool read = true;
+        for (int i = 0; i < 100; i++) g_testNow += 16, read = read && peek(k, &cell, &got, 8);
+        CHECK(read && got == 7 && g_asks == 1, "the next ones, 1.6 s of frames, read what is there now and ask nothing");
+        g_testNow += kPeekMs + 8 * kPeekApart;
+        CHECK(peek(k, &cell, &got, 8) && g_asks == 2, "asked again once two seconds or so have gone");
+        CHECK(peek(k, &cell, &got, 8) && g_asks == 2, "and then not again");
+        memset(pages, 0x5A, sizeof(pages));
+        CHECK(peek(k, pages + 100, &got, 8) && g_asks == 3 && got == 0x5A5A5A5A5A5A5A5Aull, "the block on another page: asked");
+        CHECK(peek(k, pages + 200, &got, 8) && g_asks == 3, "elsewhere on the same page: not asked");
+        const size_t edge = 4096 - (reinterpret_cast<uintptr_t>(pages) & 4095);  // the first byte of the buffer's next page
+        CHECK(peek(k, pages + edge - 4, &got, 8) && g_asks == 4, "a block that ends on the next page: asked");
+        CHECK(peek(k, pages + edge - 2, &got, 8) && g_asks == 4, "(the same two pages: not asked)");
+        CHECK(peek(k, pages + edge, &got, 8) && g_asks == 5, "(the second of them alone: asked)");
+        g_refuseRead = true;
+        g_testNow += kPeekMs + 8 * kPeekApart;
+        got = 1;
+        CHECK(!peek(k, pages + edge, &got, 8) && got == 1 && g_asks == 6, "memory that has gone: found when asked again, nothing read");
+        g_refuseRead = false;
+        CHECK(peek(k, pages + edge, &got, 8) && g_asks == 7 && peek(k, pages + edge, &got, 8) && g_asks == 7,
+              "and what was known about the place is forgotten: asked anew, once");
+        CHECK(!peek(k, nullptr, &got, 8) && !peek(k, reinterpret_cast<void*>(0x4000), &got, 8) && !peek(k, &cell, &got, 0) &&
+              !peek(k, reinterpret_cast<void*>(~uintptr_t(3)), &got, 8) && g_asks == 7,
+              "no address, a small one, no length, or one past the end of memory: no, and nothing read");
+
+        // Windows' quick question about the pages says yes: read, and ViceHook isn't asked at all
+        pPages = fakePages;
+        {
+            Peek q;
+            g_quick = QUICK_YES, g_quickCalls = 0, g_asks = 0;
+            cell = 9, read = true;
+            for (int i = 0; i < 100; i++) g_testNow += 16, read = read && peek(q, &cell, &got, 8);
+            CHECK(read && got == 9 && g_asks == 0 && g_quickCalls == 100 && g_quickPages == 1,
+                  "Windows says the page is there: read on each of 100 frames, its one page asked about, ViceHook never");
+            CHECK(peek(q, pages + edge - 4, &got, 8) && g_quickPages == 2 && g_asks == 0, "a block over two pages: both asked about");
+            g_quickBad = 1;
+            CHECK(peek(q, pages + edge - 4, &got, 8) && g_asks == 1, "the second of them not there for Windows: ViceHook is asked");
+            g_quickBad = -1;
+            bool longWay = true;
+            for (Quick how : {QUICK_LARGE, QUICK_AWAY, QUICK_NOACCESS, QUICK_GUARD, QUICK_BAD, QUICK_FAILS}) {
+                Peek z;
+                g_quick = how, g_asks = 0;
+                longWay = longWay && peek(z, &cell, &got, 8) && g_asks == 1 && peek(z, &cell, &got, 8) && g_asks == 1;
+            }
+            CHECK(longWay, "a large page, a page not touched, no access, a guard page, a bad page, the question failing: "
+                           "ViceHook is asked, once, and its yes stands");
+            Peek z;
+            g_quick = QUICK_AWAY, g_refuseRead = true, got = 3;
+            CHECK(!peek(z, &cell, &got, 8) && got == 3, "neither says yes: nothing is read");
+            g_refuseRead = false, g_quick = QUICK_YES;
+        }
+        pPages = nullptr;
+
+        // the one camera's own frames, the long way (a Windows without the quick question)
+        int placed = 0, askedIn = 0;  // frames the one camera placed, and frames with a guarded read in them
+        const auto drive = [&](int frames) {
+            for (int i = 0; i < frames; i++) {
+                const int before = g_asks;
+                chaseYaw(noseYaw(d)), frame(10);
+                placed += g_chaseWroteAt.load() == g_testNow, askedIn += g_asks > before;
+            }
+        };
+        drive(40);
+        placed = 0, g_asks = 0;
+        drive(60);
+        CHECK(placed == 60, "(the one camera places every frame)");
+        CHECK(g_asks == 0, "a second of the one camera's frames: the game's memory isn't asked about once");
+        g_asks = 0;
+        drive(600);  // 9.6 s
+        CHECK(g_asks >= 15 && g_asks <= 30, "ten seconds of them: each of its five places asks every two seconds or so");
+        // the same frames by the guarded read alone would have asked six times on each
+        // the script thread holds (the pause menu, the map): nobody says that the car is still there
+        drive(2);
+        g_asks = 0;
+        g_testNow += kVouchMs + 1;
+        int asked = 0;
+        for (int i = 0; i < 8; i++) {
+            const int before = g_asks;
+            d.frame(10, 0, 0), gameFollow(d), finalizeAt(kFollowCallA);
+            asked += g_asks > before;
+        }
+        CHECK(asked == 8, "the script thread silent: the car is asked about on every frame of the camera, as before");
+        drive(3);
+        askedIn = 0;
+        drive(30);
+        CHECK(askedIn <= 5, "it runs again: read as it is again (at most each place's own asking in half a second)");
+
+        // and the quick way, as on his PC: ViceHook isn't asked on any frame, whatever the script thread does
+        pPages = fakePages;
+        g_testNow += 2 * kPeekMs + 16 * kPeekApart;  // (the long way's answers have run out)
+        drive(5);
+        g_asks = 0, g_quickCalls = 0, placed = 0;
+        drive(600);
+        CHECK(placed == 600 && g_asks == 0, "ten seconds of the one camera's frames with Windows' quick answer: ViceHook not asked once");
+        CHECK(g_quickCalls >= 600 * 3 && g_quickCalls <= 600 * 7, "(a few quick questions a frame: the camera's three places, the script's two)");
+        g_testNow += kVouchMs + 1;
+        for (int i = 0; i < 8; i++) d.frame(10, 0, 0), gameFollow(d), finalizeAt(kFollowCallA);
+        CHECK(g_asks == 0, "the script thread silent: the car's page is asked of Windows on every frame all the same");
+        g_quick = QUICK_LARGE;  // the game's memory on large pages: the long way, and its answers stand
+        drive(40);
+        g_asks = 0;
+        drive(60);
+        CHECK(g_asks == 0, "large pages: asked of ViceHook once at each place, then a second of frames without it");
+        g_quick = QUICK_YES;
+        drive(3);
+
+        // what it took, for the developer's meter alone
+        g_spentSaid = 0;
+        for (int i = 0; i < 130; i++) drive(1), spentTick(g_testNow);
+        CHECK(g_spentSaid == 0, "nobody asked what the plugin's work takes: nothing is said");
+        for (int i = 0; i < 200; i++) {
+            if (i % 60 == 0) onMeter("vwheelie:meter", "{\"on\":1}", nullptr);
+            drive(1), g_spentScript.add(perfNow() - perfNow()), spentTick(g_testNow);
+        }
+        CHECK(g_spentSaid == 2 || g_spentSaid == 3, "the meter asks: said once a second (the first, of the time before, is left out)");
+        CHECK(has(g_spentJson, "\"cam\":") && has(g_spentJson, "\"camMost\":") && has(g_spentJson, "\"tick\":") &&
+              has(g_spentJson, "\"guard\":") && has(g_spentJson, "\"guardN\":") && has(g_spentJson, "\"lensN\":") &&
+              has(g_spentJson, "\"quick\":") && has(g_spentJson, "\"quickMost\":") && strlen(g_spentJson) < 399,
+              "the camera's frame, the script's tick, the guarded reads, the quick questions and the lens are in it");
+        CHECK(field(g_spentJson, "quickN", 0) >= 60 * 3 && field(g_spentJson, "guardN", -1) == 0,
+              "a second's quick questions are counted, and no guarded read");
+        const double camN = field(g_spentJson, "camN", 0), tickN = field(g_spentJson, "tickN", 0);
+        CHECK(camN >= 55 && camN <= 70 && tickN >= 55 && tickN <= 70, "a second's worth of each: about sixty");
+        CHECK(field(g_spentJson, "cam", -1) >= 0 && field(g_spentJson, "cam", -1) < 200 &&
+              field(g_spentJson, "camMost", -1) >= field(g_spentJson, "cam", 0), "in microseconds: an average and the most");
+        const int said = g_spentSaid;
+        g_testNow += 3100;
+        for (int i = 0; i < 130; i++) drive(1), spentTick(g_testNow);
+        CHECK(g_spentSaid == said, "the meter gone for three seconds: nothing more is said");
+    }
+    // a reload: everything as the game had it
+    onUnload();
+    CHECK(untouched() && !g_chaseIn && !g_lensIn && g_chaseCar.load() == nullptr, "unload: both calls and the lens as the game has them");
+    finalizeAt(kFollowCallA);
+    CHECK(passedOnAt(kFollowCallA) && lensOf(50) == 50, "and they go straight to the game's own code");
+    CHECK(fresh() == nullptr && g_chaseIn, "hooked again after a reload");
+    const int32_t later = 0x4321;
+    memcpy(a + 1, &later, 4);  // another mod took one after us
+    unhookChase();
+    CHECK(memcmp(a + 1, &later, 4) == 0 && memcmp(cleanB, b - 3, 16) == 0 && memcmp(cleanL, lens - 3, 16) == 0,
+          "someone else's call is left as it is, ours are put back");
+    unhookChase();
+    CHECK(true, "a second unhook is harmless");
 }
 
 // ---- the pause menu and the map: their buttons held back until the mod's picture is off the screen
 
-// (Straight at the filter, with a pad whose buttons the test holds: the line is the other tests' business.)
-static uint32_t g_padUp;  // the buttons that are up
-static bool heldPad(void*, int button) { return !(g_padUp & (1u << button)); }
-static void state(const char* json) { onState("vicewheelie:state", json, nullptr); }
-static bool has(const char* text, const char* part) { return strstr(text, part) != nullptr; }
 static char g_holdJson[64];
 static int g_holds;
-static void shown(int on) { onShown("vicewheelie:shown", on ? "{\"on\":1}" : "{\"on\":0}", nullptr); }
+static void shown(int on) { onShown("vwheelie:shown", on ? "{\"on\":1}" : "{\"on\":0}", nullptr); }
 static BOOL holdEmit(const char* name, const char* json) {
-    if (strcmp(name, "vicewheelie:hold") == 0) g_holds++, snprintf(g_holdJson, sizeof(g_holdJson), "%s", json);
+    if (strcmp(name, "vwheelie:hold") == 0) g_holds++, snprintf(g_holdJson, sizeof(g_holdJson), "%s", json);
     return TRUE;
 }
 
-static void gateTests() {
-    fresh();
-    wLoad();
-    bool (*const button)(void*, int) = ::hkButton;
-    g_next.store(heldPad);
+static void gateTests(bool (*button)(void*, int)) {
     constexpr int kOptions = 6, kShare = 4, kTouch = 20, kCross = 0;
     const EventEmitFn emitWas = pEmit;
     pEmit = holdEmit;
-    state("{\"hide\":0}");
+    CHECK(tryHook() == HOOK_DONE, "hooked for the pause and map buttons");
+    state("{\"cap\":0,\"hide\":0}");
     g_padUp = ~0u;
     for (int b : {kOptions, kShare, kTouch}) (void)button(nullptr, b);  // all up, known to the gate
 
@@ -1274,47 +1886,238 @@ static void gateTests() {
 
     // a button the mod hides is hidden first; the others are never held back
     shown(1);
-    state("{\"hide\":2}");
+    state("{\"cap\":0,\"hide\":2}");
     g_padUp = 0;
     CHECK(button(nullptr, 1) == false && button(nullptr, kCross) == true && button(nullptr, 9) == true,
           "Circle hidden as before; Cross and L1 pass with a picture up");
-    state("{\"hide\":0}");
+    state("{\"cap\":0,\"hide\":0}");
     shown(0);
     for (int b : {kOptions, kShare, kTouch}) (void)button(nullptr, b);
     g_padUp = ~0u;
     for (int b : {kOptions, kShare, kTouch}) (void)button(nullptr, b);
     g_padUp = 0;
     pEmit = emitWas;
-    fresh();
-    FRESH(main_);
+    unhook();
 }
 
-int main(int argc, char** argv) {
-    g_page = pageNear(reinterpret_cast<void*>(&viceHookDetour));
-    if (!g_page) return printf("FAIL no memory near the code\n"), 1;
-    for (int i = 0; i < 8; i++)
-        g_sdls[i] = {g_page + 0x100 * i + 0x40, g_page + 0x100 * i + 0x86,
-                     reinterpret_cast<HMODULE>(uintptr_t(0x10000 * (i + 1)))};
-    range(reinterpret_cast<void*>(&viceHookDetour), g_testViceHook, false, L"C:\\game\\mods\\ViceHook.dll");
+// ---- the menu's pair pressed at once: the arrow held back until R1 is there or its time is over
 
-    if (argc > 3) {  // hook_test <runs> <seed> <run> [rough]: that one run of that seed, told step by step
-        anyOrder(static_cast<unsigned>(atoi(argv[2])), atoi(argv[1]), argc > 4, atoi(argv[3]));
-    } else {
-        alone();
-        otherFirst();
-        otherLater();
-        otherLeaves();
-        bareJoiner();
-        circle();
-        setBack();
-        unknown();
-        threeWay();
-        records();
-        gateTests();
-        const int runs = argc > 1 ? atoi(argv[1]) : 3000;
-        for (unsigned seed = 1; seed <= 3; seed++) anyOrder(seed, runs, false);
-        for (unsigned seed = 4; seed <= 6; seed++) anyOrder(seed, runs, true);
+// Another Vice mod's buttons: kept from the game with this mod's own, each for as long as its mod says so.
+static int g_guestHolds;
+static int guestEmit(const char* name, const char*) { return strcmp(name, "vicedrag:hold") == 0 ? ++g_guestHolds : 0; }
+static void guestTests(bool (*button)(void*, int)) {
+    g_next.store(nullptr);
+    CHECK(tryHook() == HOOK_DONE, "guests: hooked");
+    const auto guest = [](const char* json) { onGuestState("vicedrag:state", json, nullptr); };
+    g_testNow += 5000;
+    state("{\"cap\":0,\"hide\":2}");
+    guest("{\"cap\":9,\"gear\":3,\"hide\":4,\"wait\":0,\"with\":0}");
+    CHECK(button(nullptr, 1) == false && button(nullptr, 2) == false, "both mods' buttons are kept");
+    CHECK(button(nullptr, 0) == true, "and no other");
+    CHECK(g_cap.load() == 0.f && g_holdGear.load() == 0, "a guest's cap and gear are not this plugin's");
+    g_testNow += 300;
+    state("{\"cap\":0,\"hide\":0}");
+    CHECK(button(nullptr, 1) == true && button(nullptr, 2) == false, "this mod's own let go: the guest's still kept");
+    g_testNow += 101;
+    CHECK(button(nullptr, 2) == true, "a guest that says nothing for 0.4 s gets nothing kept");
+    // its menu's pair: its own arrow waits for its own other button
+    CHECK(!pairArmed(13, g_testNow), "no arrow waits");
+    guest("{\"hide\":0,\"wait\":8192,\"with\":1024}");
+    CHECK(pairArmed(13, g_testNow) && !pairArmed(12, g_testNow), "the guest's arrow does");
+    CHECK(pairRest(+[](void*, int b) { return b == 10; }, nullptr, 13), "R1 down: it is the menu's");
+    CHECK(!pairRest(+[](void*, int b) { return b == 9; }, nullptr, 13), "L1 down: it is not");
+    state("{\"hide\":0,\"wait\":4096,\"with\":512}");
+    CHECK(!pairRest(+[](void*, int b) { return b == 10; }, nullptr, 12), "one mod's pair is not made up of another's");
+    CHECK(pairRest(+[](void*, int b) { return b == 9; }, nullptr, 12), "each has its own");
+    state("{\"hide\":0}"), guest("{\"hide\":0}");
+    // its picture: the pause menu waits for it too, and it is told
+    onShown("", "{\"on\":0}", nullptr);
+    CHECK(!gateArmed(g_testNow), "nothing on the screen");
+    onGuestShown("vicedrag:shown", "{\"on\":1}", nullptr);
+    CHECK(gateArmed(g_testNow), "a guest's picture is on it");
+    pEmit = guestEmit;
+    g_gateAsk.store(64), gateTick();
+    CHECK(g_guestHolds == 1, "the guest is told to take it away");
+    onGuestShown("vicedrag:shown", "{\"on\":0}", nullptr);
+    g_gateAsk.store(64), gateTick();
+    CHECK(g_guestHolds == 1, "not with nothing of its own there");
+    pEmit = nullptr;
+    g_testPlugin = L"ViceShift.asi";
+    guest("{\"hide\":1}");
+    CHECK(button(nullptr, 0) == true, "with a plugin there that goes before this one, that one keeps the guest's");
+    g_testPlugin = nullptr;
+    onGuestState("somebody:state", "{\"hide\":1}", nullptr), onGuestState(nullptr, "{}", nullptr);
+    CHECK(button(nullptr, 0) == true, "a stranger's word counts for nothing");
+    unhook();
+}
+
+static void pairTests(bool (*button)(void*, int)) {
+    constexpr int kUp = 11, kR1 = 10;
+    const char* const armed = "{\"cap\":0,\"hide\":0,\"wait\":2048,\"with\":1024}";
+    const auto down = [](int b) { g_padUp &= ~(1u << b); };
+    const auto up = [](int b) { g_padUp |= 1u << b; };
+    const auto wait = [&](int ms) { g_testNow += ms, state(armed); };
+    CHECK(tryHook() == HOOK_DONE, "hooked for the menu's pair");
+    g_padUp = ~0u;
+    state("{\"cap\":0,\"hide\":0}");
+    CHECK(!button(nullptr, kUp), "the arrow up");
+    down(kUp);
+    CHECK(button(nullptr, kUp), "no pair asked for: the arrow is the game's at once");
+    state(armed);
+    CHECK(button(nullptr, kUp), "and one it has is not taken away again");
+    up(kUp);
+    CHECK(!button(nullptr, kUp), "let go");
+
+    // the arrow first, R1 a moment later: the game never sees the arrow
+    down(kUp);
+    CHECK(!button(nullptr, kUp), "a fresh press is held back");
+    wait(60);
+    CHECK(!button(nullptr, kUp), "still");
+    down(kR1);
+    CHECK(!button(nullptr, kUp) && button(nullptr, kR1), "R1 comes with it: the pair is the mod's, R1 the game's too");
+    for (int i = 0; i < 40; i++) {
+        wait(20);
+        if (i == 20) up(kR1);
+        CHECK(!button(nullptr, kUp), "the mod's until it is let go, R1 down or not");
     }
-    printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
+    up(kUp);
+    CHECK(!button(nullptr, kUp), "let go");
+    wait(20);
+    CHECK(!button(nullptr, kUp), "and no tap after it");
+
+    // the arrow alone, held: the phone, late by 0.15 s
+    down(kUp);
+    CHECK(!button(nullptr, kUp), "held back");
+    wait(140);
+    CHECK(!button(nullptr, kUp), "for 0.15 s");
+    wait(15);
+    CHECK(button(nullptr, kUp), "then it is the game's");
+    down(kR1);
+    CHECK(button(nullptr, kUp), "and stays so, R1 or not");
+    up(kR1), up(kUp);
+    CHECK(!button(nullptr, kUp), "let go");
+
+    // the arrow alone, tapped: the phone as it is let go
+    down(kUp);
+    CHECK(!button(nullptr, kUp), "held back");
+    wait(70);
+    up(kUp);
+    CHECK(button(nullptr, kUp), "a tap reaches the game when it is let go");
+    wait(60);
+    CHECK(button(nullptr, kUp), "long enough to be seen");
+    wait(50);
+    CHECK(!button(nullptr, kUp) && !button(nullptr, kUp), "and once");
+
+    // the mod's own hiding comes first: no tap out of it afterwards
+    down(kUp);
+    CHECK(!button(nullptr, kUp), "held back");
+    g_testNow += 20;
+    state("{\"cap\":0,\"hide\":2048,\"wait\":2048,\"with\":1024}");
+    CHECK(!button(nullptr, kUp), "hidden");
+    wait(20);
+    up(kUp);
+    CHECK(!button(nullptr, kUp), "let go: nothing");
+    wait(200);
+    CHECK(!button(nullptr, kUp), "and nothing later");
+
+    // the mod silent (the pause menu): nothing is held back; another pad and another arrow are left alone
+    g_testNow += 500;
+    down(kUp);
+    CHECK(button(nullptr, kUp), "the mod silent: at once");
+    up(kUp);
+    (void)button(nullptr, kUp);
+    state(armed);
+    down(12);
+    CHECK(button(nullptr, 12), "D-pad down isn't the pair's");
+    up(12);
+    (void)button(nullptr, 12);
+    state("{\"cap\":0,\"hide\":0}");
+    g_padUp = 0;
+    unhook();
+}
+
+// ---- R1 is the game's: at once, for as long as it is held, whatever else is down
+
+static void r1Tests(bool (*button)(void*, int)) {
+    constexpr int kR1 = 10;
+    // (the menu's arrow waits for R1, and a camera button is kept from the game: neither touches R1 itself)
+    const char* const on = "{\"cap\":0,\"hide\":256,\"wait\":2048,\"with\":1024}";
+    CHECK(tryHook() == HOOK_DONE, "hooked for R1");
+    g_padUp = ~0u;
+    state(on);
+    CHECK(!button(nullptr, kR1), "R1 up");
+    for (int mate : {-1, 8, 9, 11}) {  // alone, with R3, L1, D-pad up
+        g_padUp &= ~(1u << kR1);
+        CHECK(button(nullptr, kR1), "the game gets R1 at the press");
+        if (mate >= 0) g_padUp &= ~(1u << mate), (void)button(nullptr, mate);
+        for (int t = 0; t < 1000; t += 50) {
+            g_testNow += 50, state(on);
+            CHECK(button(nullptr, kR1), "and for as long as it is held");
+        }
+        g_padUp = ~0u;
+        if (mate >= 0) (void)button(nullptr, mate);
+        CHECK(!button(nullptr, kR1), "and no longer");
+    }
+    state("{\"cap\":0,\"hide\":0}");
+    g_padUp = 0;
+    unhook();
+}
+
+int main() {
+    uint8_t* page = sdlNear(reinterpret_cast<void*>(&viceHookDetour));
+    if (!page) return printf("FAIL no memory near the code\n"), 1;
+    uint8_t* sdl = page + 64;
+    auto button = reinterpret_cast<bool (*)(void*, int)>(sdl);
+    g_testSdl = reinterpret_cast<HMODULE>(0x1234);
+    g_testButtonFn = sdl;
+
+    // ViceHook's hook: a jump to MinHook's relay, with its detour in it
+    uint8_t* relay = page + 0x200;
+    const uint64_t detour = reinterpret_cast<uint64_t>(&viceHookDetour);
+    memcpy(relay, "\xFF\x25\0\0\0\0", 6), memcpy(relay + 6, &detour, 8);
+    g_testRanges[g_testRangeCount++] = {detour, detour + 1, g_testViceHook, false, L"C:\\ViceHook.dll", false};
+    jumpTo(sdl, relay);
+    CHECK(tryHook() == HOOK_DONE && g_hooked.load(), "in the line at ViceHook's hook");
+    g_viceHookCalls = 0;
+    CHECK(button(nullptr, 1) == true && g_viceHookCalls == 1, "nothing hidden yet: ViceHook still sees and answers");
+    state("{\"cap\":12.5,\"hide\":6}");
+    CHECK(g_cap.load() == 12.5f, "the cap is read");
+    g_viceHookCalls = 0;
+    CHECK(button(nullptr, 1) == false, "Circle (bit 1) hidden from the game");
+    CHECK(button(nullptr, 2) == false, "Square (bit 2) hidden from the game");
+    CHECK(button(nullptr, 0) == true, "Cross still reaches the game");
+    CHECK(g_viceHookCalls == 3, "ViceHook's detour still ran for each read");
+    CHECK(g_kept[1].load() == 1 && g_kept[2].load() == 1 && g_kept[0].load() == 0, "the kept presses are counted");
+    CHECK(g_reads[0].load() >= 1 && g_reads[1].load() >= 2, "the reads are counted");
+    g_testNow += 399;
+    CHECK(button(nullptr, 1) == false, "still hidden 0.4 s after the last state");
+    g_testNow += 2;
+    CHECK(button(nullptr, 1) == true, "back to the game once the states stop");
+    state("{\"cap\":0,\"hide\":0}");
+    CHECK(button(nullptr, 1) == true && g_cap.load() == 0.f, "manual off: nothing hidden, no cap");
+
+    state("{\"cap\":-3,\"hide\":-1}");
+    CHECK(g_cap.load() == 0.f && g_hide.load() == 0u, "bad values are ignored");
+    state("{\"hide\":\"x\"}");
+    CHECK(g_hide.load() == 0u, "text where a number should be is ignored");
+    state("{\"cap\":1e9,\"hide\":2}");
+    CHECK(g_cap.load() == 0.f && g_hide.load() == 2u, "a cap out of range is none");
+    state("garbage");
+    CHECK(g_hide.load() == 0u, "not JSON: nothing hidden");
+
+    unhook();
+    CHECK(!g_hooked.load() && button(nullptr, 2) == true, "unhooked: nothing filtered");
+    pEmit = fakeEmit;
+    sayHello();
+    pEmit = nullptr;
+    CHECK(has(g_helloJson, "\"pad\":0,\"gradient\":true,\"styled\":true"), "the hello says the pad and what can be drawn");
+    gateTests(button);
+    pairTests(button);
+    guestTests(button);
+    r1Tests(button);
+    gearboxTests();
+    inCarTests();
+    chaseTests();
+    printf("%s: %d failed\n", g_failed ? "FAIL" : "PASS", g_failed);
     return g_failed ? 1 : 0;
 }

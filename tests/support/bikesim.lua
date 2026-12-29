@@ -1,4 +1,4 @@
--- The stand-in world for Vice Wheelie's offline tests (tests/*.lua load it with dofile).
+-- The stand-in world for ViceWheelie's offline tests (tests/*.lua load it with dofile).
 --
 -- A small rigid-body bike stands in for the game's. It knows its place, its velocity and its three axes in the world
 -- (x right, y ahead, z up), and its turning speed about each of its own axes. On the ground it rolls along its nose
@@ -9,8 +9,10 @@
 -- The pushes are taken as the mod means them: an impulse (kind 1) scaled by mass is a change of velocity, at the
 -- middle (APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS) or, off the middle (APPLY_FORCE_TO_ENTITY), a turn: the turning
 -- impulse (where x push) over the bike's inertia about each axis. opts.turnGain / opts.hopGain make each stronger or
--- weaker, a game that reads the numbers another way. A stand-in for ViceWheelie.asi answers the mod's hello and
+-- weaker, a game that reads the numbers another way (opts.yawGain: only those across the bike). A stand-in for ViceWheelie.asi answers the mod's hello and
 -- notes which buttons it is asked to keep from the game (w.st.hide).
+
+dofile("tests/support/notes.lua")
 
 local H = {}
 
@@ -69,33 +71,30 @@ local KINDS = {
   motorbike = {name = "akuma", bike = true, ride = 0.6, inertia = {p = 0.35, y = 0.35, r = 0.12}, natural = 52},
   bicycle = {name = "bmx", bike = true, ride = 0.5, inertia = {p = 0.25, y = 0.25, r = 0.08}, natural = 48},
   quad = {name = "blazer4", bike = false, ride = 0.7, inertia = {p = 0.5, y = 0.6, r = 0.35}, natural = 40},
+  -- a car, for its drag wheelie: heavy at its ends, turning about its back axle 1.3 m behind its middle
+  car = {name = "banshee", bike = false, ride = 0.45, inertia = {p = 3.04, y = 1.9, r = 0.35}, natural = 68,
+    fall = 2.4, doors = 2},
 }
 
-H.GUIDE = H.with({wheelie_guide = true})
+-- The tests named test_bike_* look at the bikes' half by itself, with the gears left to the game (manual_bikes =
+-- false): what is on the screen and which buttons are kept is then all its own. GEARED (tests/test_bike_geared.lua
+-- sets it) runs the same rides with the gears on; tests/test_both.lua is about the two together.
+H.BOTH = H.CONFIG
+H.CONFIG = H.with({pad_menu = '"rb+right"', key_menu = '"F12"'})  -- (what the ported tests press; it comes with R1 + D-pad down)
+-- the game's own wheelie with the dial as a guide: no controller (H.guided) and no lean keys
+H.GUIDE = H.with({key_lean_back = '""'})
+function H.guided(opts)
+  opts = opts or {}
+  opts.config = opts.config or H.GUIDE
+  local w = H.sim(opts)
+  w.st.noPad = true
+  w.step(90)
+  return w
+end
 -- For the tests of a hop on a button (none as the mod comes): from here on every sim's hop is on R3 as well.
 function H.onR3()
   H.CONFIG = H.with({pad_hop = '"rs"', pad_hop_bicycle = '"rs"'})
-  H.GUIDE = H.with({wheelie_guide = true})
-end
-
--- The mod draws its notes itself: each new one is put into fake.notes as well, where vh.notify's go.
-if not fake.notesWatched then
-  fake.notesWatched = true
-  local frame, last = fake.frame, nil
-  function fake.frame(n)
-    for _ = 1, n or 1 do
-      frame(1)
-      local st = fake.mod_vh and fake.mod_vh.exports.state and fake.mod_vh.exports.state()
-      local key = st and st.note and st.noteAt .. st.note
-      if key and key ~= last then fake.notes[#fake.notes + 1] = st.note end
-      last = key
-      -- (what the plugin goes by: the mod knows whether it drew anything)
-      if st and not fake.mod_vh.failed then
-        assert(st.drew == (#fake.draws > 0), "the mod says it drew: " .. tostring(st.drew) .. ", and " ..
-          #fake.draws .. " things are on the screen")
-      end
-    end
-  end
+  H.GUIDE = H.with({key_lean_back = '""'})
 end
 
 function H.sim(opts)
@@ -113,23 +112,28 @@ function H.sim(opts)
     U = {x = 0, y = 0, z = 1}, w = {p = 0, y = 0, r = 0}, air = false, pitch = 0, hide = 0,
     states = 0, plugin = opts.plugin ~= false, driver = true, crashed = false, accel = opts.accel or 7, vmax = 75,
     turnPushes = 0, airPushes = 0, hops = 0, hopped = 0, landings = 0, natural = kind.natural * RAD,
-    gameLift = opts.gameLift or 0, gt = 0, blip = 0, mostPush = 0, airFrames = 0, others = {},
+    yawPushes = 0, sidePushes = 0, mostSide = 0, alongPath = 0, gameLift = opts.gameLift or 0, gt = 0, blip = 0, mostPush = 0, airFrames = 0, others = {},
   }
   local N = fake.natives
   N["VEHICLE::GET_PED_IN_VEHICLE_SEAT"] = function(v, seat)
     if v == bike and seat == -1 and st.driver and fake.player_vehicle == bike then return fake.player end
   end
+  N["PED::IS_PED_SITTING_IN_ANY_VEHICLE"] = function() return fake.player_vehicle ~= nil end
   -- (opts.gameSaysBike = false: the game's own word is "no", as it was for a Manchez)
   N["PED::IS_PED_ON_ANY_BIKE"] = function()
     return opts.gameSaysBike ~= false and kind.bike and fake.player_vehicle == bike
   end
-  N["VEHICLE::GET_NUMBER_OF_VEHICLE_DOORS"] = function() return opts.doors or 0 end
+  N["VEHICLE::GET_NUMBER_OF_VEHICLE_DOORS"] = function() return opts.doors or kind.doors or 0 end
   N["ENTITY::GET_ENTITY_COORDS"] = function(e) return {x = e.pos.x, y = e.pos.y, z = e.pos.z} end
   N["ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS"] = function(e, o)
     local p = e.pos
     return add(p, add(scale(st.R, o.x), add(scale(st.F, o.y), scale(st.U, o.z))))
   end
   N["ENTITY::GET_ENTITY_SPEED"] = function() return math.sqrt(dot(st.v, st.v)) end
+  if opts.kind == "car" then
+    N["ENTITY::GET_ENTITY_FORWARD_VECTOR"] = function() return {x = st.F.x, y = st.F.y, z = st.F.z} end
+    N["CAM::IS_GAMEPLAY_CAM_RENDERING"] = function() return true end
+  end
   -- st.blip: frames for which the game says "in the air" though the bike stands on a wheel (a bump)
   N["ENTITY::IS_ENTITY_IN_AIR"] = function() return st.air or st.blip > 0 end
   N["VEHICLE::IS_VEHICLE_ON_ALL_WHEELS"] = function() return not st.air and math.abs(st.pitch) < 0.5 * RAD end
@@ -160,19 +164,40 @@ function H.sim(opts)
   N["ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS"] = function(e, k, v, _, rel, byMass)
     if e ~= bike or k ~= 1 or not byMass then st.badPush = true return end
     local dv = rel and add(scale(st.R, v.x), add(scale(st.F, v.y), scale(st.U, v.z))) or v
+    -- (level, in the world's axes: the wheelie's steering, a push across the bike's path)
+    if v.z == 0 and not rel then
+      st.sidePushes = st.sidePushes + 1
+      st.mostSide = math.max(st.mostSide, math.sqrt(v.x ^ 2 + v.y ^ 2))
+      st.alongPath = math.max(st.alongPath, math.abs(v.x * st.v.x + v.y * st.v.y))
+      -- (and the medium speed's, along it: opts.paceGain is what the game makes of it)
+      local sp = math.sqrt(dot(st.v, st.v))
+      local along = sp > 0.1 and (v.x * st.v.x + v.y * st.v.y) / sp or 0
+      if math.abs(along) > 0.02 then
+        st.pacePushes, st.mostPace = (st.pacePushes or 0) + 1, math.max(st.mostPace or 0, math.abs(along))
+      end
+      if not st.air then st.s = st.s + along * (opts.paceGain or 1) end
+      if st.course then st.course = st.course + (st.v.x * v.y - st.v.y * v.x) / math.max(dot(st.v, st.v), 1) end
+      return
+    end
     -- (a push down is the kickstart's dip: the ground takes it)
     if v.z < 0 then st.dips = (st.dips or 0) + 1 return end
     dv = scale(dv, opts.hopGain or 1)
     st.v = add(st.v, dv)
-    st.hops, st.hopped = st.hops + 1, st.hopped + v.z
+    -- (the gears' engine braking is a push along the bike, and no hop)
+    if v.z > 0 then st.hops, st.hopped = st.hops + 1, st.hopped + v.z end
     if st.v.z > 0.5 then st.air = true end
   end
   N["ENTITY::APPLY_FORCE_TO_ENTITY"] = function(e, k, v, at, _, rel, relAt, byMass)
     if e ~= bike or k ~= 1 or not rel or not relAt or not byMass then st.badPush = true return end
+    if v.x ~= 0 then
+      -- the wheelie's steering, a push across the bike: only by itself, and only with the front up
+      st.yawPushes = st.yawPushes + 1
+      if v.z ~= 0 or st.air or st.pitch <= 0 then st.badPush = true end
+    end
     st.turnPushes = st.turnPushes + 1
     if st.air then st.airPushes = st.airPushes + 1 end
     st.mostPush = math.max(st.mostPush, math.abs(v.x), math.abs(v.z))
-    if math.abs(v.x) > 1e-9 or math.abs(v.y) > 1e-9 then st.badPush = true end  -- only ever a pitch push
+    if math.abs(v.y) > 1e-9 then st.badPush = true end  -- never one along the bike
     -- where the push is made is along the world's axes, as the game takes it (rides' recordings); the push itself
     -- is in the bike's
     local atBody = opts.bodyOffsets and at or {x = dot(at, st.R), y = dot(at, st.F), z = dot(at, st.U)}
@@ -182,20 +207,20 @@ function H.sim(opts)
     local ip = st.air and kind.inertia.p or kind.inertia.p + 0.36
     st.w.p = st.w.p + t.x / ip * gain
     st.w.r = st.w.r + t.y / kind.inertia.r * gain
-    st.w.y = st.w.y + t.z / kind.inertia.y * gain
+    st.w.y = st.w.y + t.z / kind.inertia.y * gain * (opts.yawGain or 1)
   end
 
   fake.load(opts.dir or "mod")
   fake.enter(bike)
   if st.plugin then
-    fake.event("vicewheelie:plugin", opts.pluginJson or '{"version":2,"build":"1.4.0","hooked":true}')
+    fake.event("vwheelie:plugin", opts.pluginJson or '{"version":2,"build":"0.1.0","hooked":true}')
   end
 
   local seen = 0
   local function plugin()
     for i = seen + 1, #fake.emitted do
       local e = fake.emitted[i]
-      if e.name == "vicewheelie:state" and st.plugin then
+      if e.name == "vwheelie:state" and st.plugin then
         st.hide = tonumber(e.json:match('"hide":(%d+)')) or 0
         st.states = st.states + 1
       end
@@ -291,6 +316,20 @@ function H.sim(opts)
           -- brake holds the wheels
           if st.reverse and st.engine and b > 0.1 and s <= 0.05 then s = math.max(st.s - 3 * dt, -2) end
           local h = heading() - (pad.lx or 0) * math.min(1, math.abs(s) / 8) * 0.9 * dt
+          -- opts.oneWheel: with the front up the bike steers as rides' recordings have it. Its nose turns a little
+          -- with the stick (a quad's not at all), and the way it goes comes round to the nose only slowly
+          local course, wy = h, 0
+          if opts.oneWheel and st.pitch > 5 * RAD then
+            course = st.course or heading()
+            local own = kind.name == "blazer4" and 0 or -(pad.lx or 0) * math.min(0.3, 5 / math.max(s, 1))
+            wy = st.w.y + (own - st.w.y) * math.min(1, dt / 0.3)
+            h = heading() + wy / math.cos(st.pitch) * dt
+            local slip = (h - course + math.pi) % (2 * math.pi) - math.pi
+            course = course + math.max(-3, math.min(3, 19 * slip)) / math.max(s, 3) * dt
+            st.course, st.slip = course, slip
+          else
+            st.course = nil
+          end
           -- leant over, a two-wheeler turns that way, as hard as the lean means (st.slope: it only stands on a slope)
           if (st.lean or 0) ~= 0 and not st.slope then h = h - G * math.tan(st.lean) / math.max(s, 3) * dt end
           -- the pitch: gravity brings it back down until the middle is over the wheel (then on over), the brake
@@ -298,7 +337,7 @@ function H.sim(opts)
           local pitch = st.pitch
           local wp = st.w.p
           if pitch > 0 or wp > 0 then
-            local alpha = -G / 1.1 * math.sin(st.natural - pitch) + st.gameLift * t * (-(pad.ly or 0) + 0.3)
+            local alpha = -G / (kind.fall or 1.1) * math.sin(st.natural - pitch) + st.gameLift * t * (-(pad.ly or 0) + 0.3)
             if b > 0 then alpha = alpha - 9 * b * 0.6 end
             wp = wp + alpha * dt
           elseif pitch < 0 or wp < 0 then
@@ -313,10 +352,11 @@ function H.sim(opts)
             st.crashed, st.driver, st.looped = true, false, true
             fake.enter(nil)
           end
-          st.pitch, st.w = pitch, {p = wp, y = 0, r = 0}
+          st.pitch, st.w = pitch, {p = wp, y = wy, r = 0}
           groundAxes(h, pitch)
           st.s = s
-          st.v = {x = math.cos(h) * s, y = math.sin(h) * s, z = st.v.z}
+          if not st.course then course = h end
+          st.v = {x = math.cos(course) * s, y = math.sin(course) * s, z = st.v.z}
           if st.v.z > 0.5 then
             st.air = true
           else
@@ -364,6 +404,7 @@ function H.sim(opts)
   function w.has(s)
     return w.text(function(d) return type(d.text) == "string" and d.text:find(s, 1, true) end) ~= nil
   end
+  dofile("tests/support/menu.lua")(w)
   function w.logged(pattern)
     for _, l in ipairs(fake.logs) do if tostring(l):find(pattern, 1, true) then return true end end
     return false

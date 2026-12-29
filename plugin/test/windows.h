@@ -23,6 +23,9 @@ typedef struct {
     size_t RegionSize;
     DWORD State, Protect, Type;
 } MEMORY_BASIC_INFORMATION;
+// (two words the real header makes macros of, from 16-bit days: a field or a variable can't be named so)
+#define far
+#define near
 #define TRUE 1
 #define FALSE 0
 #define APIENTRY
@@ -41,6 +44,18 @@ typedef struct {
 #define PAGE_EXECUTE_READWRITE 0x40
 #define PAGE_EXECUTE_WRITECOPY 0x80
 #define PAGE_GUARD 0x100
+typedef void* PVOID;
+typedef void* HANDLE;
+#define WINAPI
+#define PAGE_READONLY 0x02
+// <psapi.h>'s record of one page, as K32QueryWorkingSetEx fills it in
+typedef struct {
+    PVOID VirtualAddress;
+    struct {
+        uintptr_t Valid : 1, ShareCount : 3, Win32Protection : 11, Shared : 1, Node : 6, Locked : 1, LargePage : 1,
+            Reserved : 7, Bad : 1, ReservedUlong : 32;
+    } VirtualAttributes;
+} PSAPI_WORKING_SET_EX_INFORMATION;
 #define DLL_PROCESS_ATTACH 1
 #define DLL_PROCESS_DETACH 0
 
@@ -48,6 +63,7 @@ typedef struct {
 extern HMODULE g_testSdl;            // what GetModuleHandleW(L"SDL3.dll") gives
 extern void* g_testButtonFn;         // what GetProcAddress(sdl, "SDL_GetGamepadButton") gives
 extern ULONGLONG g_testNow;          // GetTickCount64
+extern const wchar_t* g_testPlugin;    // another plugin that is loaded, by name (or nullptr)
 extern HMODULE g_testViceHook;       // what GetModuleHandleW(L"ViceHook.dll") gives
 // What VirtualQuery says of an address. The test lists the addresses that are a module's code (base: the module,
 // file: its path; read-only, as a module's code is) and those where nothing is any more (gone); everything else is
@@ -138,6 +154,7 @@ inline LONG64 InterlockedCompareExchange64(volatile LONG64* d, LONG64 x, LONG64 
     return __sync_val_compare_and_swap(d, c, x);
 }
 inline HMODULE GetModuleHandleW(const wchar_t* name) {
+    if (g_testPlugin && wcscmp(name, g_testPlugin) == 0) return reinterpret_cast<HMODULE>(0x77);
     if (wcscmp(name, L"ViceHook.dll") == 0) return g_testViceHook;
     return wcscmp(name, L"SDL3.dll") == 0 ? g_testSdl : nullptr;
 }
@@ -145,3 +162,12 @@ inline void* GetProcAddress(HMODULE m, const char* name) {
     return m && m == g_testSdl && strcmp(name, "SDL_GetGamepadButton") == 0 ? g_testButtonFn : nullptr;
 }
 inline BOOL DisableThreadLibraryCalls(HMODULE) { return TRUE; }
+// (the plugin's own timers: 100 ns ticks, as on Windows)
+typedef struct { LONG64 QuadPart; } LARGE_INTEGER;
+inline BOOL QueryPerformanceCounter(LARGE_INTEGER* t) {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    t->QuadPart = ts.tv_sec * 10000000LL + ts.tv_nsec / 100;
+    return TRUE;
+}
+inline BOOL QueryPerformanceFrequency(LARGE_INTEGER* f) { return f->QuadPart = 10000000, TRUE; }
