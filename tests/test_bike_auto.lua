@@ -73,6 +73,77 @@ test("the throttle and the brake set the speed, with the front up all along", fu
   ok(state().wheelie and least > 28, "still up: " .. least)
 end)
 
+-- a steep wheelie's engine, as claus's logs have it: next to nothing over 45 degrees once it is moving
+local STEEP = {steep = 0.15, brakeUp = 1}
+for _, angle in ipairs({50, 60}) do
+  test("at " .. angle .. " degrees too the triggers have the speed, both ways", function()
+    local w = ride(STEEP, {balance_point = angle}, 14)
+    local function go(n, throttle, brake)
+      local v = w.speed()
+      local least, most = hold(w, n, throttle, brake)
+      eq(state().wheelie, "wheelie", "still up")
+      ok(least > angle - 3 and most < angle + 3, "held: " .. least .. " to " .. most)
+      ok(not w.st.badPush and (w.st.mostPace or 0) <= 0.31, "gentle: " .. (w.st.mostPace or 0))
+      return (w.speed() - v) * 60 / n
+    end
+    hold(w, 90, 1)
+    local full = go(180, 1)
+    ok(full > 2.5 and full < 6, "wide open: " .. full .. " m/s2")
+    ok(w.speed() * 3.6 > 80, "in three seconds: " .. w.speed() * 3.6)
+    local shut = go(60, 0)
+    ok(shut < 0 and shut > -4, "shut it rolls: " .. shut)
+    local brake = go(60, 0, 1)
+    ok(brake < -5, "on the brake: " .. brake)
+    local some = go(120, 0.5)
+    ok(some > 0.5 and some < full, "half of it, less: " .. some)
+    go(1500, 0.5)
+    local half = w.speed()
+    go(1500, 1)
+    ok(w.speed() > half + 8, "further in is faster: " .. half .. ", " .. w.speed())
+  end)
+end
+
+test("an engine that does it by itself gets no help", function()
+  local w = ride({accel = 14}, {}, 12)
+  hold(w, 60, 1)
+  w.st.pacePushes = 0
+  hold(w, 60, 1)
+  eq(w.st.pacePushes, 0)
+end)
+
+test("beside a mod with manual gears it isn't pushed past what that one allows, and its word is forgotten", function()
+  for _, by in ipairs({"vsgears:", "vrgears:", "vmgears:", "viceshift:"}) do
+    fake.reset()
+    local w = ride({steep = 0.05, brakeUp = 1}, {balance_point = 50}, 12)
+    local function tell(cap) fake.event(by .. "state", '{"cap":' .. cap .. ',"hide":0}') end
+    hold(w, 420, function(i) if i % 12 == 1 then tell(20.5) end return 1 end)
+    eq(state().wheelie, "wheelie", by)
+    ok(w.speed() > 19 and w.speed() < 20.6, by .. " up to its gear's top: " .. w.speed())
+    w.st.pacePushes = 0
+    hold(w, 60, function() tell(w.speed() - 0.2) return 1 end)
+    eq(w.st.pacePushes, 0, by .. " nothing with its clutch in")
+    hold(w, 240, 1)
+    ok(w.speed() > 24, by .. " gone: " .. w.speed())
+  end
+end)
+
+test("the wheelie lasts as long as the stick is back: over a jump, a stop, and the stick swept round", function()
+  local w = ride({}, {}, 16)
+  hold(w, 90, 0.6)
+  w.launch(5)
+  while w.st.air do w.step(1, 0, 0, 0, 1) end
+  hold(w, 60, 0)
+  eq(state().wheelie, "wheelie", "up again after a jump, the throttle shut")
+  for i = 1, 60 do w.step(1, 0.6, 0, i % 12 < 6 and 1 or 0.9, i % 12 < 6 and 0.4 or -0.22) end
+  eq(state().wheelie, "wheelie", "the stick swept round its side")
+  local guard = 0
+  while state().wheelie and guard < 600 do w.step(1, 0, 1, 0, 1) guard = guard + 1 end
+  ok(not state().wheelie and w.speed() < 1.5, "braked to a stop it comes down: " .. w.speed())
+  w.step(20, 0, 0, 0, 1)
+  hold(w, 150, 1)
+  eq(state().wheelie, "wheelie", "and up again on the throttle, the stick never let go")
+end)
+
 test("the stick let go sets it down, and pulled back again on the way it comes up again", function()
   local w = ride()
   hold(w, 90, 0.6)
@@ -109,18 +180,12 @@ test("the front comes up on a little throttle, not off it, on the brake or from 
   eq(state().wheelie, nil)
 end)
 
-test("it steers, and a medium speed is held in it", function()
+test("it steers", function()
   local w = ride({oneWheel = true}, {}, 14)
   hold(w, 60, 1)
   local least, most = hold(w, 60, 0.5, 0, 0.8, 0.5)
   ok(w.st.yawPushes > 20 and w.st.sidePushes > 20, "pushed round the bend")
   ok(least > 29 and most < 35, "as high as ever: " .. least .. " to " .. most)
-  fake.reset()
-  w = ride({}, {wheelie_hold_speed = true, wheelie_speed = 40}, 14)
-  hold(w, 240, 1)
-  hold(w, 240, 1)
-  ok(math.abs(w.speed() * 3.6 - 40) < 2, "40 km/h: " .. w.speed() * 3.6)
-  eq(state().wheelie, "wheelie")
 end)
 
 test("a stoppie holds itself as well, on the brake with the stick forward", function()

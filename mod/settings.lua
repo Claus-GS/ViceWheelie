@@ -5,7 +5,7 @@
 local M = {}
 
 local TAG = "ViceWheelie"
-M.VERSION = "1.6.1"
+M.VERSION = "1.6.2"
 
 M.DEFAULTS = {
   -- the whole mod
@@ -13,7 +13,7 @@ M.DEFAULTS = {
   skip_models = {}, bike_models = {}, quad_models = {}, car_models = {}, unknown_models = true,
   kickstart = true,
   -- wheelies, stoppies and the bunny hop
-  wheelies = true, wheelie_steering = 1.0, wheelie_hold_speed = false, wheelie_speed = 60,
+  wheelies = true, wheelie_steering = 1.0,
   wheelie_auto = false, wheelie_assist = true, stoppie_assist = true, wheelie_difficulty = 5,
   balance_difficulty = 1.0, balance_assist = 30, balance_point = 32, balance_point_bicycle = 32,
   balance_point_quad = 30, loop_out = true, soft_set_down = true, invert_stick = false,
@@ -36,7 +36,7 @@ M.INNER = {drag = false, drag_angle = 14, drag_difficulty = 4, drag_steering = 1
 M.RANGES = {
   balance_point = {20, 60}, balance_point_bicycle = {20, 60}, balance_point_quad = {20, 55},
   wheelie_difficulty = {1, 10}, balance_difficulty = {0.3, 2.5}, balance_assist = {0, 100},
-  wheelie_steering = {0, 2}, wheelie_speed = {30, 120},
+  wheelie_steering = {0, 2},
   hop_height = {0.2, 2.5}, hop_height_bicycle = {0.2, 2.5}, hop_height_quad = {0.2, 2.5},
   dial_scale = {0.5, 2}, dial_x = {0.05, 0.95}, dial_y = {0.05, 0.95},
 }
@@ -48,7 +48,7 @@ M.MENU_KEYS = {}
 for k in ([[mod_on units kickstart
   wheelies wheelie_auto wheelie_assist stoppie_assist wheelie_difficulty loop_out wheelie_steering hop hop_height
   hop_height_bicycle hop_height_quad balance_point balance_point_bicycle balance_point_quad
-  wheelie_hold_speed wheelie_speed balance_dial wheelie_length
+  balance_dial wheelie_length
   pad_menu key_menu key_lean_back key_lean_forward key_hop]]):gmatch("%S+") do
   M.MENU_KEYS[k] = true
 end
@@ -283,6 +283,7 @@ function M.load()
         if t.wheelie_auto == nil then t.wheelie_auto = t.wheelie_guide end
         t.wheelie_guide = nil
       end
+      t.wheelie_hold_speed, t.wheelie_speed = nil, nil  -- ("Hold a medium speed", up to 1.6.1: it is gone)
       for k, v in pairs(t) do
         given[k] = accept(k, v, "config.lua")
         lines[k] = lineText(v)

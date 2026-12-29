@@ -18,7 +18,7 @@ while you steer.
 Close the game first. With ViceHook's installer:
 
 ```
-install.bat -Mod path\to\ViceWheelie-1.6.1.zip
+install.bat -Mod path\to\ViceWheelie-1.6.2.zip
 ```
 
 By hand: copy `asi\ViceWheelie.asi` into the mods folder (the one with `ViceHook.dll`) and the `scripts\vice-wheelie` folder into that
@@ -44,7 +44,7 @@ The keys in `this type` have none until you give them one. Every button and key 
 
 **Wheelies** on the menu's first page has three choices: the game's own, **Automatic** (hold the stick back on a little
 throttle, and the front comes up to your angle and stays there) and **You balance** (you hold it, on the dial).
-**Wheelie settings** has the difficulty, the angle, how well you turn with the front up, and a steady speed to weave with.
+**Wheelie settings** has the difficulty, the angle and how well you turn with the front up.
 
 ## With my other mods
 

@@ -633,10 +633,29 @@ local function touched(pad)
 end
 C.touched = touched
 
+-- The speed that a mod with manual gears beside this one holds the bike to (its gear's top, a shift, the clutch): the
+-- word it has for its own plugin, said at every change and five times a second. An automatic wheelie's help on the
+-- throttle stays under it (wheelie.lua, DRIVE).
+local caps = {}
+for _, by in ipairs({"vsgears:", "vrgears:", "vmgears:", "viceshift:"}) do
+  vh.on(by .. "state", function(_, v)
+    local cap = type(v) == "table" and tonumber(v.cap)
+    caps[by] = cap and cap > 0 and {cap = cap, at = vh.ticks()} or nil
+  end)
+end
+local function capNow(now)
+  local least
+  for _, c in pairs(caps) do
+    if now - c.at < 500 and (not least or c.cap < least) then least = c.cap end
+  end
+  return least
+end
+
 function C.begin(now)
   F.on, F.pad, F.phone, F.gtAsked, F.swAsked = true, nil, nil, false, false
   F.seated, F.ftAsked = false, false
   C.drew, C.drive, C.now = false, nil, now
+  C.cap = capNow(now)
   for k in pairs(C.hide) do C.hide[k] = nil end
   local pad = C.pad()
   if pad and now - (C.padUsedAt or -1e9) >= 250 and touched(pad) then C.padUsedAt = now end

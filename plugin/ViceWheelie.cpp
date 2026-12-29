@@ -13,7 +13,7 @@
 //                                        on every change. When they stop (the game paused, the mod off or failed),
 //                                        the buttons come back after 0.4 s and the cap after 1 s.
 //   Lua -> plugin  "vwheelie:hello"  {} : asks for the next message.
-//   plugin -> Lua  "vwheelie:plugin" {"version": 2, "build": "1.6.1", "hooked": bool, 
+//   plugin -> Lua  "vwheelie:plugin" {"version": 2, "build": "1.6.2", "hooked": bool, 
 //                  "pad": 0 none yet, 1 Xbox, 2 PlayStation, 3 another, "gradient": bool, "styled": bool: what this
 //                  ViceHook can draw}, asked for, and on a change.
 //   plugin -> Lua  "vwheelie:cap_refused" {} : ViceHook couldn't set this car's speed cap.

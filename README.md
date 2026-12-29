@@ -31,7 +31,7 @@ while you steer.
   one on the other, and it gets harder the longer you hold it. Come down and you see how far you got.
 - **Or automatic.** Hold the stick back on a little throttle: the front comes up to your angle and stays there, and you steer and
   do the speed.
-- **You can turn with the front up**, and hold a steady speed to weave through traffic.
+- **You can turn with the front up.**
 - **Stoppies**, by the same rules the other way round.
 - **A bunny hop** on a flick of the left stick, and **a kickstart** for motorbikes and quads.
 - **Controller or keyboard.**
@@ -42,6 +42,7 @@ while you steer.
 
 | Version | What's new |
 |---|---|
+| [1.6.2](CHANGELOG.md) | Automatic wheelies: the stick holds the front up, the triggers set the speed at any angle |
 | [1.6.1](CHANGELOG.md) | The name is one word now, nothing else |
 | [1.6.0](CHANGELOG.md) | Automatic wheelies, steering in a wheelie, your own angle, a steady speed, a new menu, works next to my other mods |
 | [1.5.2](../../releases/tag/v1.5.2) | A bike can be walked backwards before its kick |
@@ -74,7 +75,7 @@ feel. The full history is in [CHANGELOG.md](CHANGELOG.md).
 Close the game first. With ViceHook's installer:
 
 ```
-install.bat -Mod path\to\ViceWheelie-1.6.1.zip
+install.bat -Mod path\to\ViceWheelie-1.6.2.zip
 ```
 
 By hand: copy `asi\ViceWheelie.asi` into the mods folder (the one with `ViceHook.dll`) and the `scripts\vice-wheelie` folder into that
@@ -100,7 +101,7 @@ The keys in `this type` have none until you give them one. Every button and key 
 
 **Wheelies** on the menu's first page has three choices: the game's own, **Automatic** (hold the stick back on a little
 throttle, and the front comes up to your angle and stays there) and **You balance** (you hold it, on the dial).
-**Wheelie settings** has the difficulty, the angle, how well you turn with the front up, and a steady speed to weave with.
+**Wheelie settings** has the difficulty, the angle and how well you turn with the front up.
 
 ## Riding a wheelie
 
@@ -176,7 +177,7 @@ If you report a problem, please add the `ViceWheelie` lines from `ViceHook.log`,
 ## Building from source
 
 On Linux, WSL or MSYS2, with Lua 5.4, luacheck, g++, MinGW-w64 and zip, `scripts/build.sh` lints, tests, builds
-`ViceWheelie.asi` and writes `dist/ViceWheelie-1.6.1.zip`.
+`ViceWheelie.asi` and writes `dist/ViceWheelie-1.6.2.zip`.
 
 More on how it works inside: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md). GitHub Actions runs the same build on every push
 and pull request, and its Release workflow (Actions tab) publishes the zip.
