@@ -4,7 +4,7 @@ local H = dofile("tests/support/bikesim.lua")
 -- the needle as it is with no assist: these tests are about the balance itself
 local RAW = H.with({balance_assist = 0})
 
-local function state() return fake.mod_vh.exports.state() end
+local function state() return fake.mod_vh.exports.state().bike end
 
 -- a rider who keeps the needle on the green spot
 local function balance(w, frames)

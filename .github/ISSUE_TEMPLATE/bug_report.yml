@@ -11,15 +11,15 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: Vice Wheelie, ViceHook, and your runner (VODKA, larp, ...) with its version
-      placeholder: Vice Wheelie 1.2.0, ViceHook 0.24.0, VODKA 0.5.5
+      description: ViceWheelie, ViceHook, and your runner (VODKA, larp, ...) with its version
+      placeholder: ViceWheelie 1.6.1, ViceHook 0.24.0, VODKA 0.9.0
     validations:
       required: true
   - type: textarea
     id: log
     attributes:
       label: ViceHook.log
-      description: The lines with "Vice Wheelie" or "ViceWheelie.asi" in them (ViceHook.log is in the mods folder)
+      description: The lines with "ViceWheelie" in them (ViceHook.log is in the mods folder)
       render: text
   - type: input
     id: car

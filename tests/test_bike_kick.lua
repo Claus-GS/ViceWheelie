@@ -3,7 +3,7 @@
 local H = dofile("tests/support/bikesim.lua")
 H.onR3()
 
-local function state() return fake.mod_vh.exports.state() end
+local function state() return fake.mod_vh.exports.state().bike end
 
 -- the dice the mod rolls for how many kicks a bike takes: the tests say how they fall
 local random = math.random
@@ -253,10 +253,7 @@ end)
 test("turning the mod off on a bike that wasn't started leaves no engine held: it runs", function()
   local w = getOn()
   ok(not w.st.engine)
-  fake.press("F11")
-  w.step(3)
-  fake.key("RETURN", true) w.step(1) fake.key("RETURN", false) w.step(1)  -- the top row: Vice Wheelie (everything)
-  fake.press("F11")
+  w.power()
   w.step(10)
   ok(w.st.engine, "the mod off: the engine runs, the game as it comes")
   eq(state().kick, nil)
@@ -282,20 +279,18 @@ end)
 test("the menu has the kickstart's switch: turned off while the engine waits, it starts; and it is kept", function()
   local w = getOn()
   ok(not w.st.engine)
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
-  ok(w.has("KICKSTART") and w.has("Bikes need a kick to start"), "the row is there, under its own heading")
-  ok(w.has("Engine off: hold the throttle and kick it over"), "and the line under the top says why it stands")
-  -- (rows that can be stood on: 1 the top switch, 2 balance wheelies, 3 and 4 the two start assists, 5 the
-  -- difficulty, 6 the flip, 7 the hop, 8 its height, 9 the kickstart)
-  for _ = 2, 9 do fake.key("DOWN", true) w.step(1) fake.key("DOWN", false) w.step(1) end
+  ok(w.has("engine off: kick it over"), "the line under the top says why it stands")
+  ok(w.go() and w.has("Kick to start"), "the row is there, on the bikes' page")
+  while not w.hot():find("Kick to start", 1, true) do w.key("DOWN") end
   ok(w.has("Hold the throttle: left stick up, then down"), "the foot of the menu says how")
   fake.key("RETURN", true) w.step(1) fake.key("RETURN", false) w.step(1)
   w.step(3)
   ok(w.st.engine, "switched off: the engine runs")
   eq(state().kick, nil)
   ok(w.store():find('"kickstart":false', 1, true), "kept in store.json")
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
   -- and from then on a bike he gets on starts as the game starts it
   fake.enter(nil)
@@ -464,7 +459,7 @@ test("the first time ever, a rider who sits on the throttle is told whose kickst
   w.step(100, 1)
   ok(not fake.noted("kickstart"), "not at once")
   w.step(100, 1)
-  eq(fake.last_note(), "Vice Wheelie kickstart: the R1 + D-pad down menu switches it off")
+  eq(fake.last_note(), "ViceWheelie kickstart: the R1 + D-pad right menu turns it off")
   ok(#fake.last_note() <= 70, "short enough for a note's one line")
   local notes = #fake.notes
   w.step(400, 1)
@@ -488,11 +483,11 @@ test("the first time ever, a rider who sits on the throttle is told whose kickst
   fake.reset()
   w = getOn({config = H.with({key_menu = '""'})})
   w.step(200, 1)
-  eq(fake.last_note(), "Vice Wheelie kickstart: the R1 + D-pad down menu switches it off")
+  eq(fake.last_note(), "ViceWheelie kickstart: the R1 + D-pad right menu turns it off")
   fake.reset()
   w = getOn({config = H.with({key_menu = '""', pad_menu = '""'})})
   w.step(200, 1)
-  eq(fake.last_note(), "Vice Wheelie kickstart: config.lua switches it off")
+  eq(fake.last_note(), "ViceWheelie kickstart: config.lua turns it off")
 end)
 
 test("a bike that is gone from under him ends the kickstart, and is no mark against it", function()
@@ -508,10 +503,10 @@ test("the menu open while the engine waits: its buttons are kept from the game, 
   local w = getOn()
   w.step(10)
   eq(w.st.hide, 0, "waiting for its kick: nothing kept")
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
   eq(w.st.hide, 1 | 2 | 4 | 8 | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14), "the D-pad and the face buttons")
-  fake.press("F11")
+  fake.press("F12")
   w.step(3)
   eq(w.st.hide, 0, "and none again when it shuts")
 end)

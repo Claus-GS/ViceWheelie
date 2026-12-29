@@ -2,7 +2,7 @@
 -- held, for its own reverse (the rider's feet), and the engine is off again after it.
 local H = dofile("tests/support/bikesim.lua")
 
-local function state() return fake.mod_vh.exports.state() end
+local function state() return fake.mod_vh.exports.state().bike end
 
 -- a bike the rider walks up to and gets on, its engine waiting for a kick
 local function getOn(opts, noPad)

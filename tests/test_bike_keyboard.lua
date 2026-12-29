@@ -1,6 +1,6 @@
 -- Riding on the keyboard: two keys lean the rider, the throttle held holds the needle still, a key hops.
 local H = dofile("tests/support/bikesim.lua")
-local function state() return fake.mod_vh.exports.state() end
+local function state() return fake.mod_vh.exports.state().bike end
 local STORE = '{"hints":{"keys":true}}'
 
 local function keys(back, forward)
@@ -185,20 +185,21 @@ end)
 test("the lean keys are the menu's rider's, not the bike's, while the menu is open", function()
   local w = sim()
   w.rollTo(9)
-  fake.press("F11")
+  fake.press("F12")
   w.step(3, 1)
   keys(true)
   fake.key("B", true)
   w.step(60, 1)
   eq(state().wheelie, nil, "no wheelie")
   eq(state().hop, nil, "no hop")
-  ok(w.has("Keyboard: Z leans back, T forward, B hops"), "the menu says the keys")
+  w.go()
+  ok(w.has("Z leans back, T forward, B hops"), "the menu says the keys")
   keys()
   fake.key("B", false)
 end)
 
 test("the keys are told once ever to a rider with no controller, never to one with", function()
-  local text = "Vice Wheelie: Z leans back, T forward, B hops"
+  local text = "ViceWheelie: Z leans back, T forward, B hops"
   local function told() local n = 0 for _, t in ipairs(fake.notes) do if t == text then n = n + 1 end end return n end
   local w = sim({store = "{}"})
   w.step(400)
@@ -230,7 +231,7 @@ test("several keys, other keys and names that are none", function()
   eq(state().wheelie, "wheelie", "the second of two")
 end)
 
-test("with the guide on, or without the lean keys, the keyboard has the game's own wheelie as before", function()
+test("without the lean keys the keyboard has the game's own wheelie as before", function()
   local w = sim({config = H.GUIDE})
   w.rollTo(9)
   keys(true)

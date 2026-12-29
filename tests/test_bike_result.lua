@@ -1,6 +1,6 @@
 -- When a wheelie is over: its length for a moment under where the dial was, and the longest one kept.
 local H = dofile("tests/support/bikesim.lua")
-local function state() return fake.mod_vh.exports.state() end
+local function state() return fake.mod_vh.exports.state().bike end
 
 -- a rider who keeps the needle on the green spot
 local function balance(w, frames)
@@ -202,7 +202,7 @@ test("a broken store is no trouble: the longest start from nothing", function()
 end)
 
 test("with 'Show each wheelie's length' off nothing is drawn, and the longest is still kept", function()
-  local w = H.sim({config = H.with({readout = false})})
+  local w = H.sim({config = H.with({wheelie_length = false})})
   w.step(30)
   wheelie(w, 240)
   w.step(2, 0.2)
@@ -252,10 +252,6 @@ test("the mod switched off takes the line off the screen", function()
   wheelie(w, 240)
   w.step(2, 0.2)
   ok(drawn("WHEELIE  NEW BEST"), "shown")
-  fake.press("F11")
-  w.step(3)
-  fake.key("RETURN", true) w.step(1) fake.key("RETURN", false) w.step(1)  -- the top switch
-  fake.press("F11")
-  w.step(3)
+  w.power()
   ok(not drawn("WHEELIE  NEW BEST"), "gone with the mod off")
 end)
