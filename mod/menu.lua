@@ -136,14 +136,6 @@ end
 local WHEELIES = {"Game's own", "Automatic", "You balance"}
 local WHEELIE_TIPS = {"The game's own, with no dial", "Hold the stick back: it balances itself",
   "You hold the balance yourself, on the dial"}
--- The speed a wheelie is held at, in the units on the screen
-local function wheelieSpeed()
-  local mph = cfg.units == "mph"
-  local per = mph and 1.609344 or 1
-  local got, moved = row.slide("Wheelie speed", math.floor(cfg.wheelie_speed / per + 0.5), mph and 20 or 30,
-    mph and 70 or 120, 5, "The speed a wheelie is held at", mph and " mph" or " km/h")
-  if moved then SET.keep("wheelie_speed", math.floor(got * per + 0.5)) end
-end
 -- (the first page's own rows: everything about a bike but the wheelie's finer settings)
 local function tricks()
   local how = not cfg.wheelies and 1 or cfg.wheelie_auto and 2 or 3
@@ -154,8 +146,8 @@ local function tricks()
     if new > 1 then SET.keep("wheelie_auto", new == 2) end
   end
   if cfg.wheelies then
-    row.page("wheelie", "Wheelie settings", cfg.wheelie_auto and "Angle, steering, a steady speed" or
-      "Difficulty, angle, steering, a steady speed", nil, "bikes")
+    row.page("wheelie", "Wheelie settings", cfg.wheelie_auto and "The angle it holds, steering" or
+      "Difficulty, angle, steering", nil, "bikes")
   end
   row.switch("hop", "Bunny hop", W and W.S.keys and "Hold its key for a higher hop, let go to jump" or
     "Flick the left stick from bottom to top")
@@ -181,8 +173,6 @@ PAGES.wheelie = {title = "Wheelies", draw = function()
   if not auto then
     row.switch("loop_out", "Flip over when too far back", "Off: the front only drops, the bike never flips")
   end
-  row.switch("wheelie_hold_speed", "Hold a medium speed", "A wheelie stays at one speed, to weave with")
-  if cfg.wheelie_hold_speed then wheelieSpeed() end
   if not auto then
     row.switch("wheelie_assist", "Wheelie start assist", W and W.S.keys and
       "Always on when you ride on the keyboard" or "Full throttle + stick back lifts the front wheel")

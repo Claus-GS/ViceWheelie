@@ -96,7 +96,7 @@ test("the automatic wheelie is one step to the side, and its settings leave out 
   ok(w.has("Automatic") and w.has("Hold the stick back: it balances itself"), "picked")
   ok(w.store():find('"wheelie_auto":true', 1, true), "kept")
   ok(w.go("Wheelie settings >"), "its settings")
-  ok(w.has("Wheelie angle") and w.has("Wheelie steering") and w.has("Hold a medium speed"))
+  ok(w.has("Wheelie angle") and w.has("Wheelie steering") and not w.has("medium speed") and not w.has("Wheelie speed"))
   for _, s in ipairs({"Difficulty", "Flip over", "Wheelie start assist"}) do ok(not w.has(s), "no " .. s) end
 end)
 
